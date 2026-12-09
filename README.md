@@ -55,7 +55,8 @@ $V say build/voice $D build/lts.plist "Hello there." -o hello.wav --set preset=1
 ```
 
 The apps read the voice from `build/voice-bundle`: the voice directory plus
-`cmudict.dict` and `lts.plist`. Then generate the Xcode project with
+`cmudict.dict`, `lts.plist`, and CMUdict's license as `cmudict-LICENSE`
+(its terms require the notice wherever the dictionary is redistributed). Then generate the Xcode project with
 `xcodegen` in `apps/SynthVoice` and build the `SynthVoiceHost` (macOS) or
 `SynthVoiceiOS` scheme. Set your own development team and bundle
 identifiers in `apps/SynthVoice/project.yml`.
@@ -70,7 +71,8 @@ swift test
 
 The code is MIT (`LICENSE`), except the REAPER port, which stays Apache 2.0
 (`NOTICE`). No GPL code is used or linked. LJSpeech is in the public domain;
-CMUdict is BSD-style. The optional teacher scripts in `tools/teacher` run
+CMUdict is BSD-style, and `NOTICE` carries its notice for the entries in
+`Homographs.swift`. The optional teacher scripts in `tools/teacher` run
 only permissively licensed models and are never part of the synthesizer.
 
 A voice built from LJSpeech is made of one real person's recorded speech.
