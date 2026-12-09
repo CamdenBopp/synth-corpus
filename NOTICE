@@ -1,0 +1,22 @@
+Synth
+Copyright 2026 the Synth authors.
+
+This product includes software derived from REAPER (Robust Epoch And Pitch
+EstimatoR), https://github.com/google/REAPER
+Copyright 2015 Google Inc. All rights reserved.
+Author: David Talkin (dtalkin@google.com)
+Licensed under the Apache License, Version 2.0:
+http://www.apache.org/licenses/LICENSE-2.0
+
+The following files are a Swift port of REAPER, with modifications described
+in their headers:
+  Sources/SynthDSP/EpochTracker.swift
+    (from epoch_tracker/epoch_tracker.cc and epoch_tracker_main.cc)
+  Sources/SynthDSP/EpochTrackerSignal.swift
+    (from epoch_tracker/fft.cc, epoch_tracker/fd_filter.cc and
+    epoch_tracker/lpc_analyzer.cc)
+REAPER ships no NOTICE file of its own.
+
+Tests/SynthDSPTests/ReaperReferenceFixture.swift embeds an excerpt of
+LJSpeech 1.1 (LJ001-0001), which is in the public domain, and output values
+produced by the reference REAPER on that excerpt.

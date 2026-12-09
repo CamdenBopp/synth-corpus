@@ -1,0 +1,40 @@
+Settings
+Wi-Fi
+Bluetooth
+Notifications
+Control Center
+Do Not Disturb
+App Store
+FaceTime
+iMessage
+AirDrop
+Safari
+Spotify
+Instagram
+WhatsApp
+Gmail
+Netflix
+Amazon
+Uber
+Slack
+Discord
+Messages, 3 unread
+Battery 85 percent
+Double tap to open.
+Swipe up or down to select a custom action.
+Back button
+Search field
+Dismiss
+Toggle button, on
+Signal strength, 4 of 4 bars
+Low Power Mode
+Screen Time
+Wallpaper
+Siri
+Apple Music
+Podcasts
+Photos
+Calendar
+Clock, 9:41 AM
+Weather, 72 degrees
+YouTube

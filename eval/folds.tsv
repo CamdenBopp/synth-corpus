@@ -1,0 +1,33 @@
+date	tag	f8	f24	f32	f48	total	config
+2026-12-08	base	169	164	152	169	654	--set preset=1
+2026-12-08	beam39	168	166	152	170	656	--set preset=1 --set beam=39
+2026-12-08	beam41	173	160	155	166	654	--set preset=1 --set beam=41
+2026-12-08	tf2	176	149	130	163	618	--set preset=1 --set joinNucleusOnly=1 --set tailPitch=1 --set tailFall=2
+2026-12-08	nuc	174	148	131	165	618	--set preset=1 --set joinNucleusOnly=1
+2026-12-08	gain1	158	168	165	172	663	--set preset=1 --set joinGainMatch=1
+2026-12-08	ljr	159	137	150	151	597	--set preset=1
+2026-12-08	base12	174	148	131	165	618	--set preset=1
+2026-12-08	csg3	153	134	142	150	579	--set preset=1 --set codaStopGain=3
+2026-12-08	csg6	151	131	151	155	588	--set preset=1 --set codaStopGain=6
+2026-12-08	csg1.5	156	138	146	150	590	--set preset=1 --set codaStopGain=1.5
+2026-12-08	csg4.5	152	133	144	153	582	--set preset=1 --set codaStopGain=4.5
+2026-12-08	cse10	173	142	152	162	629	--set preset=1 --set codaStopExtraMs=10
+2026-12-08	cse20	171	149	142	168	630	--set preset=1 --set codaStopExtraMs=20
+2026-12-08	base13	153	134	142	150	579	--set preset=1
+2026-12-09	tf2b	152	131	141	151	575	--set preset=1 --set tailPitch=1 --set tailFall=2
+2026-12-09	ow0.5	153	134	142	150	579	--set preset=1 --set otherWord=0.5
+2026-12-09	ow1	153	134	142	150	579	--set preset=1 --set otherWord=1
+2026-12-09	ow2	153	134	142	150	579	--set preset=1 --set otherWord=2
+2026-12-09	ow0.5-b	161	134	128	148	571	--set preset=1 --set otherWord=0.5
+2026-12-09	ow1-b	163	126	132	127	548	--set preset=1 --set otherWord=1
+2026-12-09	ow2-b	163	129	133	133	558	--set preset=1 --set otherWord=2
+2026-12-09	ow1.5-b	162	120	126	134	542	--set preset=1 --set otherWord=1.5
+2026-12-09	base15	162	120	126	134	542	--set preset=1
+2026-12-09	op0.5	152	122	127	141	542	--set preset=1 --set otherPair=0.5
+2026-12-09	op1	157	131	142	152	582	--set preset=1 --set otherPair=1
+2026-12-09	op2	160	135	141	161	597	--set preset=1 --set otherPair=2
+2026-12-09	j0.7	157	124	125	125	531	--set preset=1 --set join=0.7
+2026-12-09	j1.4	136	131	121	130	518	--set preset=1 --set join=1.4
+2026-12-09	dur0.5	155	122	132	129	538	--set preset=1 --set duration=0.5
+2026-12-09	dur2	148	124	115	144	531	--set preset=1 --set duration=2
+2026-12-09	p5	157	123	126	132	538	--set preset=1 --set pitch=5

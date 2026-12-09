@@ -1,0 +1,103 @@
+name: SynthVoice
+options:
+  bundleIdPrefix: CamdenBopp
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+packages:
+  Synth:
+    path: ../..
+settings:
+  base:
+    DEVELOPMENT_TEAM: 68Z6A6ACWF
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "15"
+targets:
+  SynthVoiceHost:
+    type: application
+    platform: macOS
+    sources: [Host]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: CamdenBopp.SynthVoice
+        PRODUCT_NAME: Synth Voice
+        PRODUCT_MODULE_NAME: SynthVoiceHost
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Synth Voice
+        ENABLE_APP_SANDBOX: YES
+        ENABLE_HARDENED_RUNTIME: YES
+    dependencies:
+      - target: SynthVoiceExtension
+        embed: true
+        codeSign: true
+  SynthVoiceExtension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - Extension
+      - path: ../../build/voice-bundle
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: CamdenBopp.SynthVoice.SynthVoiceExtension
+        INFOPLIST_FILE: Extension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Extension/Extension.entitlements
+        ENABLE_APP_SANDBOX: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: Synth
+        product: SynthVoice
+      - package: Synth
+        product: SynthText
+      - package: Synth
+        product: SynthDSP
+      - sdk: CoreAudioKit.framework
+  SynthVoiceiOS:
+    type: application
+    platform: iOS
+    sources: [HostiOS]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: CamdenBopp.SynthVoice.iOS
+        PRODUCT_NAME: Synth Corpus
+        PRODUCT_MODULE_NAME: SynthVoiceiOS
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Synth Corpus
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        TARGETED_DEVICE_FAMILY: "1"
+    dependencies:
+      - target: SynthVoiceiOSExtension
+        embed: true
+        codeSign: true
+  SynthVoiceiOSExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Extension/SynthAudioUnit.swift
+      - path: Extension/AudioUnitFactory.swift
+      - path: ../../build/voice-bundle
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: CamdenBopp.SynthVoice.iOS.Extension
+        PRODUCT_NAME: SynthCorpusExtension
+        PRODUCT_MODULE_NAME: SynthCorpusExtension
+        INFOPLIST_FILE: ExtensioniOS/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: Synth
+        product: SynthVoice
+      - package: Synth
+        product: SynthText
+      - package: Synth
+        product: SynthDSP
