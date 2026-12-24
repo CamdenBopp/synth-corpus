@@ -271,6 +271,9 @@ func batchCommand(_ arguments: [String]) throws {
     let overrides = try takeOverrides(&arguments)
     let reportEndings = arguments.contains("--endings")
     arguments.removeAll { $0 == "--endings" }
+    // Trace one row per selected diphone back to the alignment file.
+    let trace = arguments.contains("--trace")
+    arguments.removeAll { $0 == "--trace" }
     // --phones writes NNN.phones.tsv beside each file: phone, word index,
     // start and end in seconds.
     let writePhones = arguments.contains("--phones")
@@ -303,6 +306,23 @@ func batchCommand(_ arguments: [String]) throws {
             let result = synthesizer.synthesize(String(line))
             let audio = speakingRate == 1 ? result.audio : stretcher.stretch(result.audio, rate: speakingRate)
             try audio.write(to: output.appending(path: String(format: "%03d.wav", i + 1)))
+            if trace {
+                var rows = ["leftIndex\tutterance\tposition\tleft\tright\tcontinued\tleftWord\trightWord"]
+                func word(_ i: Int) -> String {
+                    guard result.phones.indices.contains(i), let w = result.phones[i].word,
+                          result.words.indices.contains(w) else { return "-" }
+                    return result.words[w].text
+                }
+                var previous: DiphoneUnit?
+                for (k, index) in result.selection.units.enumerated() {
+                    let u = database.units[Int(index)]
+                    let continued = previous.map { u.follows($0) } ?? false
+                    rows.append("\(k)\t\(u.utterance)\t\(u.position)\t\(u.left)\t\(u.right)\t\(continued)\t\(word(k))\t\(word(k + 1))")
+                    previous = u
+                }
+                try rows.joined(separator: "\n").write(to: output.appending(path: String(format: "%03d.units.tsv", i + 1)),
+                                                      atomically: true, encoding: .utf8)
+            }
             if writePhones { try writeTimings(result, to: output, number: i + 1) }
             audioSeconds += result.audio.duration
             units += result.selection.units.count

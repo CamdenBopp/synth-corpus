@@ -33,6 +33,10 @@ sample.
 
 ## Building a voice
 
+For a new narrator, start with the [automated ingestion and listening checks](tools/ingest/README.md).
+They accept paired audio and text chapters or a segmented corpus, stage a
+candidate voice and generate a VoiceOver-friendly review at 1× and 1.6×.
+
 The voice data (about 3.8 GB) is not in this repository. Build it from
 [LJSpeech 1.1](https://keithito.com/LJ-Speech-Dataset/) and
 [CMUdict](https://github.com/cmusphinx/cmudict), placed in
