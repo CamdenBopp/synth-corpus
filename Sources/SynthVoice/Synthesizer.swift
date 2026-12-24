@@ -26,6 +26,7 @@ public struct Synthesizer: Sendable {
 
     /// Pause lengths in seconds by phrase ending.
     public var pauses: [PhraseBreak: Double] = [.none: 0, .minor: 0.25, .major: 0.5, .question: 0.5]
+    private var balancePhrases = false
     public var leadingPause = 0.1
     public var trailingPause = 0.3
     /// Ends the audio on true silence of `trailingPause`: corpus units end
@@ -63,6 +64,18 @@ public struct Synthesizer: Sendable {
     /// joins inside stressed vowels, predicted breathing pauses. Learned
     /// models the voice lacks stay off rather than failing.
     public mutating func useApprovedSettings() {
+        // Switching back from the fluent preset restores the original costs.
+        balancePhrases = false
+        let defaults = UnitSelector.Weights()
+        selector.weights.questionVoicing = defaults.questionVoicing
+        selector.weights.longVowel = defaults.longVowel
+        selector.weights.unvoicedVowelJoin = defaults.unvoicedVowelJoin
+        selector.weights.splice = defaults.splice
+        selector.weights.bridgePitch = defaults.bridgePitch
+        selector.weights.joinPitch = defaults.joinPitch
+        selector.weights.duration = defaults.duration
+        selector.weights.durationTolerance = defaults.durationTolerance
+        selector.weights.pitch = defaults.pitch
         useDurationPredictor = durationPredictor != nil
         usePhraseBreaks = phraseBreaks != nil
         useIntonationModel = intonation != nil
@@ -73,6 +86,8 @@ public struct Synthesizer: Sendable {
         // Charge join placement only in stressed vowels and diphthongs:
         // four held-out folds (820 utterances) 654 to 618 errors.
         selector.weights.joinLocationNucleusOnly = true
+        concatenator.adaptiveFade = false
+        concatenator.levelMatch = 0
         concatenator.boundaryJoinPhones = [.S, .SH, .F, .TH]
         padTrailingSilence = true
         silenceEdges = true
@@ -84,7 +99,38 @@ public struct Synthesizer: Sendable {
         selector.weights.fricativeVoicing = Self.approvedFricativeVoicing
         codaStopGainDB = Self.approvedCodaStopGainDB
         selector.weights.otherWord = Self.approvedOtherWord
+        selector.weights.outerContext = Self.approvedOuterContext
         selector.weights.vVoiceBarTarget = Self.approvedVVoiceBarTarget
+    }
+
+    /// Favor continuous recordings and steadier timing while keeping the
+    /// recorded waveform, phrase breaks and question contour intact.
+    public mutating func useFluentSettings() {
+        useApprovedSettings()
+        selector.weights.longVowel = 12
+        selector.weights.unvoicedVowelJoin = 4
+        selector.weights.splice = 0.8
+        selector.weights.bridgePitch = 5
+        selector.weights.joinPitch = 7
+        // Keep longer runs from winning at the expense of rhythm or stress.
+        selector.weights.duration = 1.6
+        selector.weights.durationTolerance = 0.55
+        selector.weights.pitch = 6
+        intonationSpread = 1.5
+    }
+
+    /// Same recordings and timings as the fluent preset, with level
+    /// matching and correlation-aware mixing at recording changes.
+    public mutating func useSmoothSettings() {
+        useFluentSettings()
+        concatenator.levelMatch = 0.85
+        concatenator.adaptiveFade = true
+    }
+
+    public mutating func useBalancedSettings() {
+        useSmoothSettings()
+        selector.weights.questionVoicing = 4
+        balancePhrases = true
     }
 
     public static let approvedIntonationSpread: Float = 2
@@ -96,6 +142,8 @@ public struct Synthesizer: Sendable {
     /// Four held-out folds: 0 579 errors, 0.5 571, 1 548, 1.5 542, 2 558.
     /// No effect without the voice's wordkeys.bin.
     public static let approvedOtherWord: Float = 1.5
+    /// Weigh the second neighboring phone on each side of a diphone.
+    public static let approvedOuterContext: Float = 1
     public static let approvedVVoiceBarTarget: Float = 0.2
 
     public init(database: UnitDatabase, phonemizer: Phonemizer) {
@@ -128,6 +176,11 @@ public struct Synthesizer: Sendable {
     }
 
     public func targetPhones(_ phrases: [PhonemizedPhrase]) -> [TargetPhone] {
+        var minor: [Int] = []
+        return targetPhones(phrases, minor: &minor)
+    }
+
+    private func targetPhones(_ phrases: [PhonemizedPhrase], minor: inout [Int]) -> [TargetPhone] {
         var phones = [TargetPhone(phone: .sil, pause: leadingPause)]
         var endings: [PhraseBreak] = [.none]
         var wordIndex = 0
@@ -144,6 +197,7 @@ public struct Synthesizer: Sendable {
             }
             let pause = p == phrases.count - 1 ? trailingPause : (pauses[phrase.ending] ?? 0)
             if pause > 0, phones.last?.phone != .sil {
+                if phrase.ending == .minor && p + 1 < phrases.count { minor.append(phones.count) }
                 phones.append(TargetPhone(phone: .sil, pause: pause)); endings.append(.none)
             }
         }
@@ -235,7 +289,8 @@ public struct Synthesizer: Sendable {
 
     public func synthesize(_ text: String) -> Result {
         let phrases = phrased(phonemizer.phonemize(text))
-        let phones = targetPhones(phrases)
+        var minor: [Int] = []
+        let phones = targetPhones(phrases, minor: &minor)
         let selection = selector.select(DiphoneTarget.sequence(phones))
         let rendering = concatenator.renderDetailed(selection.units)
         var samples = rendering.samples
@@ -280,6 +335,12 @@ public struct Synthesizer: Sendable {
         if padTrailingSilence {
             Self.padSilence(&samples, edges: &edges, seconds: trailingPause, fadeSeconds: Self.trailingFadeSeconds,
                             sampleRate: selector.database.sampleRate)
+        }
+        if balancePhrases, edges.count == phones.count + 1, selection.diagnostics.isEmpty {
+            let rate = selector.database.sampleRate
+            Self.balanceConsonants(&samples, phones: phones, edges: edges, rate: rate)
+            Self.trimStopClosures(&samples, edges: &edges, joins: &joins, phones: phones, rate: rate)
+            Self.trimQuietBreaks(&samples, edges: &edges, joins: &joins, minor: minor, rate: rate)
         }
         return Result(audio: MonoAudio(samples: samples, sampleRate: selector.database.sampleRate),
                       phones: phones, selection: selection, words: phrases.flatMap(\.words),
@@ -374,5 +435,109 @@ public struct Synthesizer: Sendable {
     static func remap(_ t: Int, from a: (Int, Int), to b: (Int, Int)) -> Int {
         guard a.1 > a.0 else { return b.0 }
         return b.0 + Int((Double(t - a.0) * Double(b.1 - b.0) / Double(a.1 - a.0)).rounded())
+    }
+}
+
+extension Synthesizer {
+    /// Soften long, isolated final releases and sibilants that are louder
+    /// than nearby vowels. A quiet consonant is never boosted.
+    static func balanceConsonants(_ samples: inout [Float], phones: [TargetPhone], edges: [Int], rate: Double) {
+        func level(_ i: Int) -> Float {
+            let r = edges[i]..<max(edges[i], edges[i + 1])
+            guard !r.isEmpty else { return -100 }
+            let energy = samples[r].reduce(Float(0)) { $0 + $1 * $1 }
+            return 10 * log10(max(1e-10, energy / Float(r.count)))
+        }
+        // A soft interior word can disappear between louder recordings.
+        // Use the strongest vowel, preserving relative stress within the word.
+        var first = 0
+        while first < phones.count {
+            var end = first + 1
+            while end < phones.count && phones[end].word == phones[first].word { end += 1 }
+            defer { first = end }
+            guard phones[first].word != nil, first > 0, end < phones.count,
+                  phones[first - 1].phone != .sil, phones[end].phone != .sil,
+                  let peak = (first..<end).filter({ phones[$0].phone.isVowel }).map(level).max(),
+                  peak < -24, peak > -34, edges[end] > edges[first] else { continue }
+            let word = edges[first]..<edges[end]
+            let headroom = samples[word].reduce(Float(0)) { max($0, abs($1)) }
+            if headroom < 0.7 {
+                applyGain(&samples, spans: [word], db: min(3, -24 - peak), rampSeconds: 0.055, sampleRate: rate)
+            }
+        }
+        for i in phones.indices {
+            let span = edges[i]..<max(edges[i], edges[i + 1])
+            let attenuation: Float
+            switch phones[i].phone {
+            case .K where i + 1 < phones.count && phones[i + 1].phone == .sil:
+                // Keep short closures and very faint releases intact.
+                let duration = Float(Double(span.count) / rate)
+                attenuation = min(4.5, max(0, (duration - 0.085) * 75), max(0, level(i) + 46))
+            case .S, .SH:
+                var vowels: [Float] = []
+                for direction in [-1, 1] {
+                    var j = i + direction
+                    while phones.indices.contains(j), phones[j].phone != .sil, abs(j - i) <= 4 {
+                        if phones[j].phone.isVowel { vowels.append(level(j)); break }
+                        j += direction
+                    }
+                }
+                guard !vowels.isEmpty else { continue }
+                let nearby = vowels.reduce(0, +) / Float(vowels.count)
+                attenuation = min(5, max(0, level(i) - max(-23, nearby - 1)))
+            default: continue
+            }
+            if attenuation > 0 {
+                applyGain(&samples, spans: [span], db: -attenuation, rampSeconds: 0.009, sampleRate: rate)
+            }
+        }
+    }
+
+    /// Remove only quiet space from the middle of minor breaks. Preserve
+    /// audible breaths, releases, onsets and the alignment of all later units.
+    static func trimQuietBreaks(_ samples: inout [Float], edges: inout [Int], joins: inout [Int],
+                                minor: [Int], rate: Double) {
+        let keep = Int(rate * 0.11), fade = Int(rate * 0.005)
+        guard fade > 0 else { return }
+        for i in minor.reversed() where i > 0 && i + 2 < edges.count {
+            let extra = edges[i + 1] - edges[i] - keep
+            guard extra > fade else { continue }
+            let cut = edges[i] + keep / 2
+            let end = cut + extra
+            removeQuietInterval(&samples, edges: &edges, joins: &joins, cut: cut, end: end, fade: fade)
+        }
+    }
+
+    /// Some alignments leave part of the stop closure in the preceding
+    /// vowel. Shorten only a continuous quiet interval spanning that cut.
+    static func trimStopClosures(_ samples: inout [Float], edges: inout [Int], joins: inout [Int],
+                                 phones: [TargetPhone], rate: Double) {
+        let fade = Int(rate * 0.005)
+        guard fade > 0 else { return }
+        for i in phones.indices.reversed() where i > 0 && i + 1 < phones.count {
+            guard phones[i].phone == .K, phones[i - 1].phone.isVowel, phones[i + 1].phone == .sil,
+                  edges[i + 1] - edges[i] > Int(0.12 * rate) else { continue }
+            var left = edges[i], right = left
+            while left > edges[i - 1] && abs(samples[left - 1]) < 0.008 { left -= 1 }
+            while right < edges[i + 1] && abs(samples[right]) < 0.008 { right += 1 }
+            let cut = left + Int(0.025 * rate)
+            let end = min(right - Int(0.015 * rate), cut + Int(0.065 * rate))
+            guard cut < edges[i], end > edges[i], right < edges[i + 1] else { continue }
+            removeQuietInterval(&samples, edges: &edges, joins: &joins, cut: cut, end: end, fade: fade)
+        }
+    }
+
+    private static func removeQuietInterval(_ samples: inout [Float], edges: inout [Int], joins: inout [Int],
+                                            cut: Int, end: Int, fade: Int) {
+        guard cut >= fade, end + fade <= samples.count,
+              samples[(cut - fade)..<(end + fade)].allSatisfy({ abs($0) < 0.008 }) else { return }
+        for k in 0..<fade {
+            let w = Float(k) / Float(fade)
+            samples[cut - fade + k] *= 1 - w
+            samples[end + k] *= w
+        }
+        samples.removeSubrange(cut..<end)
+        for k in edges.indices where edges[k] > cut { edges[k] = max(cut, edges[k] - (end - cut)) }
+        for k in joins.indices where joins[k] > cut { joins[k] = max(cut, joins[k] - (end - cut)) }
     }
 }

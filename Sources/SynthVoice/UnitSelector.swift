@@ -37,6 +37,10 @@ public struct DiphoneTarget: Sendable, Equatable {
     /// Word keys of the two phones (nil for pauses).
     public var leftWord: UInt32?
     public var rightWord: UInt32?
+    /// The phones two away from the diphone (before `previous`, after
+    /// `next`), nil past the ends of the sequence.
+    public var previous2: Phone?
+    public var next2: Phone?
 
     /// Diphones between consecutive phones, with the same context definitions
     /// the database builder uses.
@@ -54,7 +58,9 @@ public struct DiphoneTarget: Sendable, Equatable {
                                  previous: i > 0 ? phones[i - 1].phone : nil,
                                  next: i + 2 < phones.count ? phones[i + 2].phone : nil,
                                  leftPosition: a.position, rightPosition: b.position,
-                                 leftWord: a.wordKey, rightWord: b.wordKey)
+                                 leftWord: a.wordKey, rightWord: b.wordKey,
+                                 previous2: i > 1 ? phones[i - 2].phone : nil,
+                                 next2: i + 3 < phones.count ? phones[i + 3].phone : nil)
         }
     }
 }
@@ -84,6 +90,15 @@ public struct UnitSelector: Sendable {
         public var join: Float = 1.0
         /// Per octave of F0 difference across a join.
         public var joinPitch: Float = 4.0
+        /// Fixed cost for breaking a recorded run inside a phrase.
+        public var splice: Float = 0
+        /// Per octave beyond a two-semitone allowance when the cut itself
+        /// lacks pitch on one or both sides of a consonant.
+        public var bridgePitch: Float = 0
+        /// Cost per octave beyond 1.6 times the predicted whole vowel.
+        public var longVowel: Float = 0
+        /// Cost of splicing inside a vowel where either cut has no pitch.
+        public var unvoicedVowelJoin: Float = 0
         public var joinVoicing: Float = 0.5
         /// Join cost multiplier inside obstruents (stops, fricatives,
         /// affricates), where one edge frame of noise says little about the
@@ -156,6 +171,8 @@ public struct UnitSelector: Sendable {
         /// 6 also reshuffled statements and cost 3 words of 231 on the
         /// test set.
         public var unvoicedPitchMiss: Float = 4.0
+        /// Additional miss for an unpitched vowel in a yes/no rise.
+        public var questionVoicing: Float = 0
         /// Per octave that each half of a unit is longer or shorter than half
         /// the duration model's expected length for that phone, beyond
         /// `durationTolerance` octaves. Phone lengths in the corpus scatter
@@ -168,6 +185,10 @@ public struct UnitSelector: Sendable {
         public var phoneticContext: Float = 1.0
         /// Share of `phoneticContext` charged when only the manner class matches.
         public var phoneticContextManner: Float = 0.5
+        /// Cost of a mismatch in the phone two away on either side (the
+        /// recorded phone before `previous`, after `next`), with the same
+        /// manner-class discount. 0 turns it off.
+        public var outerContext: Float = 0
         public init() {}
     }
 
@@ -195,6 +216,9 @@ public struct UnitSelector: Sendable {
     /// Fixed for a database, so computed once rather than per request.
     var typicalityCosts: [Float] = []
     let nextPhones: [Int8]
+    /// Per unit, the phone two before (after) it, or -1.
+    let previous2Phones: [Int8]
+    let next2Phones: [Int8]
 
     public init(database: UnitDatabase) {
         self.database = database
@@ -244,6 +268,13 @@ public struct UnitSelector: Sendable {
         }
         previousPhones = previous
         nextPhones = next
+        var previous2 = [Int8](repeating: -1, count: units.count), next2 = previous2
+        for i in units.indices.dropLast() where units[i + 1].follows(units[i]) {
+            previous2[i + 1] = previous[i]
+            next2[i] = next[i + 1]
+        }
+        previous2Phones = previous2
+        next2Phones = next2
         typicalityCosts = units.map { typicality($0) }
 
     }
@@ -276,10 +307,14 @@ public struct UnitSelector: Sendable {
     static func phone(_ code: Int8) -> Phone? { code < 0 ? nil : phonesByIndex[Int(code)] }
 
     func contextMismatch(_ recorded: Int8, _ wanted: Phone?) -> Float {
+        contextMismatch(recorded, wanted, weight: weights.phoneticContext)
+    }
+
+    func contextMismatch(_ recorded: Int8, _ wanted: Phone?, weight: Float) -> Float {
         guard let wanted else { return 0 }
-        guard recorded >= 0 else { return weights.phoneticContext }
+        guard recorded >= 0 else { return weight }
         if Int(recorded) == wanted.index { return 0 }
-        return Self.mannerByIndex[Int(recorded)] == wanted.manner ? weights.phoneticContext * weights.phoneticContextManner : weights.phoneticContext
+        return Self.mannerByIndex[Int(recorded)] == wanted.manner ? weight * weights.phoneticContextManner : weight
     }
 
     /// Distance of a unit's pitch from the contour's target, beyond the
@@ -290,7 +325,8 @@ public struct UnitSelector: Sendable {
         guard let f0 else {
             guard Self.expectsVoicing(phone) else { return 0 }
             let tolerance = rising ? weights.questionTolerance : weights.pitchTolerance
-            return weights.pitch * max(0, weights.unvoicedPitchMiss + (rising ? weights.pitchTolerance : 0) - tolerance) / 12
+            let miss = weights.unvoicedPitchMiss + (rising && phone.isVowel ? weights.questionVoicing : 0)
+            return weights.pitch * max(0, miss + (rising ? weights.pitchTolerance : 0) - tolerance) / 12
         }
         let signed = 12 * log2(f0 / target)
         let tolerance = rising && signed < 0 ? weights.questionTolerance : weights.pitchTolerance
@@ -468,6 +504,10 @@ public struct UnitSelector: Sendable {
             + pitchMismatch(u.startJoin.f0, t.leftPosition, u.left) + pitchMismatch(u.endJoin.f0, t.rightPosition, u.right)
             + durationMismatch(u.boundary - u.start, t.left, t.context.leftStress, t.leftPosition)
             + durationMismatch(u.end - u.boundary, t.right, t.context.rightStress, t.rightPosition)
+        if weights.outerContext > 0 {
+            cost += contextMismatch(previous2Phones[i], t.previous2, weight: weights.outerContext) +
+                contextMismatch(next2Phones[i], t.next2, weight: weights.outerContext)
+        }
         func stress(_ a: Int?, _ b: Int?) {
             guard let a, let b else { return }
             if (a == 1) != (b == 1) { cost += weights.stressClass } else if a != b { cost += weights.stressDigit }
@@ -501,9 +541,17 @@ public struct UnitSelector: Sendable {
         return cost
     }
 
-    func joinCost(_ ia: Int, _ ib: Int) -> Float {
+    func joinCost(_ ia: Int, _ ib: Int, expectedVowel: Float? = nil) -> Float {
         let a = database.units[ia], b = database.units[ib]
-        if b.follows(a) { return 0 }
+        // The vowel spans two units. Even a seamless recorded run can
+        // carry excessive emphasis for the new sentence.
+        var timing: Float = 0
+        if let expectedVowel, expectedVowel > 0, a.right == b.left {
+            let length = Float((a.end - a.boundary) + (b.boundary - b.start))
+            let limit = 1.6 * expectedVowel
+            if length > limit { timing = weights.longVowel * log2(length / limit) }
+        }
+        if b.follows(a) { return timing }
         let scale = weights.phoneScaledJoin ? phoneScales[a.right.index] : nil
         var cost = cepstralDistance(a.endJoin.cepstrum, b.startJoin.cepstrum, from: 0, scale: scale)
         if weights.joinContext > 0, let context = joinContext {
@@ -515,7 +563,19 @@ public struct UnitSelector: Sendable {
         case (nil, nil): break
         default: cost += weights.joinVoicing
         }
-        return weights.join * cost * (Self.sonorants.contains(a.right) || a.right.isVowel || a.right == .sil ? 1 : weights.obstruentJoin)
+        if a.right != .sil {
+            cost += weights.splice
+            if a.right.isVowel, a.endJoin.f0 == nil || b.startJoin.f0 == nil {
+                cost += weights.unvoicedVowelJoin
+            }
+            if weights.bridgePitch > 0, !a.right.isVowel,
+               a.endJoin.f0 == nil || b.startJoin.f0 == nil,
+               let before = a.endJoin.f0 ?? a.startJoin.f0,
+               let after = b.startJoin.f0 ?? b.endJoin.f0 {
+                cost += weights.bridgePitch * max(0, abs(log2(before / after)) - 2.0 / 12)
+            }
+        }
+        return timing + weights.join * cost * (Self.sonorants.contains(a.right) || a.right.isVowel || a.right == .sil ? 1 : weights.obstruentJoin)
             + weights.joinLocation * (weights.joinLocationNucleusOnly
                 ? Self.nucleusAudibility(a.right, stress: a.context.rightStress)
                 : Self.joinAudibility(a.right, stress: a.context.rightStress))
@@ -593,6 +653,7 @@ public struct UnitSelector: Sendable {
     public func select(_ targets: [DiphoneTarget]) -> Selection {
         var diagnostics: [SelectionDiagnostic] = []
         var lists: [[Int32]] = []
+        var vowelLengths: [Float?] = []
         var targetCosts: [[Float]] = []
         var previous: [Int32] = []
         for t in targets {
@@ -629,6 +690,12 @@ public struct UnitSelector: Sendable {
                 }
             }
             lists.append(chosen)
+            // Align with retained lists, including when a target was skipped.
+            if weights.longVowel > 0, t.left.isVowel, let position = t.leftPosition, !position.finalSyllable {
+                vowelLengths.append(position.expectedSamples)
+            } else {
+                vowelLengths.append(nil)
+            }
             // Corpus successors added past the shortlist pay their tail too.
             targetCosts.append(chosen.map { i in
                 targetCost(i, t) + (tails[i] ?? (tailed ? audioCost(i) : 0))
@@ -644,7 +711,7 @@ public struct UnitSelector: Sendable {
             var from = [Int](repeating: 0, count: lists[step].count)
             for (j, b) in lists[step].enumerated() {
                 for (i, a) in lists[step - 1].enumerated() {
-                    let s = score[i] + joinCost(Int(a), Int(b))
+                    let s = score[i] + joinCost(Int(a), Int(b), expectedVowel: vowelLengths[step])
                     if s < next[j] { next[j] = s; from[j] = i }
                 }
                 next[j] += targetCosts[step][j]

@@ -57,6 +57,47 @@ struct JoinContextTests {
         return selector
     }
 
+    @Test func pitchAcrossConsonantsRespectsPausesAndNaturalRuns() {
+        func cost(_ phone: Phone, after: Float?, contiguous: Bool = false) -> Float {
+            var a = Self.unit(.AA, phone, start: 0, end: 200, utterance: 0)
+            var b = Self.unit(phone, .AA, start: 200, end: 400, utterance: contiguous ? 0 : 1)
+            b.position = 1
+            a.startJoin.f0 = 150
+            b.endJoin.f0 = after
+            var selector = UnitSelector(database: UnitDatabase(sampleRate: Self.rate, units: [a, b], pool: PCMPool(samples: [])))
+            selector.weights.splice = 1
+            selector.weights.bridgePitch = 6
+            return selector.joinCost(0, 1)
+        }
+        #expect(cost(.T, after: 160) == 1)
+        #expect(cost(.T, after: nil) == 1)
+        #expect(abs(cost(.T, after: 300) - 6) < 0.0001)
+        #expect(cost(.T, after: 300, contiguous: true) == 0)
+        #expect(cost(.sil, after: 300) == 0)
+    }
+
+    @Test func longVowelsAreScoredEvenWithinOneRecording() {
+        let a = Self.unit(.T, .UW, start: 0, end: 400, utterance: 0)
+        var b = Self.unit(.UW, .AH, start: 400, end: 640, utterance: 0)
+        b.position = 1
+        var selector = UnitSelector(database: UnitDatabase(sampleRate: Self.rate, units: [a, b], pool: PCMPool(samples: [])))
+        selector.weights.longVowel = 12
+        selector.weights.unvoicedVowelJoin = 4
+        // The two halves contribute 200 and 120 samples.
+        #expect(selector.joinCost(0, 1) == 0)
+        #expect(selector.joinCost(0, 1, expectedVowel: 200) == 0)
+        #expect(selector.joinCost(0, 1, expectedVowel: 100) == 12)
+    }
+
+    @Test func unvoicedCutPenaltyIsSpecificToVowels() {
+        for phone in [Phone.AH, .S, .sil] {
+            var selector = Self.selector(phone, spread: 1)
+            let base = selector.joinCost(0, 2)
+            selector.weights.unvoicedVowelJoin = 4
+            #expect(selector.joinCost(0, 2) == base + (phone == .AH ? 4 : 0))
+        }
+    }
+
     @Test func mismatchedSurroundingsCostMore() {
         var selector = Self.selector(.S, spread: 1)
         #expect(selector.joinCost(0, 2) == selector.joinCost(0, 4))

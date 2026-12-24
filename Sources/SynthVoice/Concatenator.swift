@@ -37,6 +37,23 @@ public struct Concatenator: Sendable {
     let extractor: MFCCExtractor?
     /// Voiced crossfade length in pitch periods.
     public var crossfadePeriods = 1.0
+    /// Compensate for cancellation at joins between unrelated waveforms.
+    public var adaptiveFade = false
+    /// Attenuate the louder side of a voiced splice before blending.
+    public var levelMatch: Float = 0
+
+    /// Compare equal windows from the halves that will actually play.
+    /// Keep natural level changes and never amplify a quiet or noisy cut.
+    static func seamGains(_ a: ArraySlice<Float>, _ b: ArraySlice<Float>, share: Float) -> (Float, Float) {
+        guard !a.isEmpty, a.count == b.count else { return (1, 1) }
+        let x = a.reduce(Float(0)) { $0 + $1 * $1 }
+        let y = b.reduce(Float(0)) { $0 + $1 * $1 }
+        guard min(x, y) > Float(a.count) * 0.0001 else { return (1, 1) }
+        let step = 10 * log10(x / y)
+        let correction = min(5, max(0, abs(step) - 1.5) * share)
+        let gain = pow(10, -correction / 20)
+        return step > 0 ? (gain, 1) : (1, gain)
+    }
 
     public init(database: UnitDatabase) {
         self.database = database
@@ -103,6 +120,7 @@ public struct Concatenator: Sendable {
         var out: [Float] = []
         var epochs: [Int] = []
         var starts: [Int] = [], boundaries: [Int] = [], joins: [Int] = [], atBoundary: [Bool] = []
+        let ramp = max(1, Int(0.035 * rate))
         // Copies pool[from..<to] to the end of the output with its epochs.
         func copy(_ from: Int, _ to: Int) {
             guard to > from else { return }
@@ -111,7 +129,6 @@ public struct Concatenator: Sendable {
         }
         var previous: DiphoneUnit?
         var previousIndex = -1
-        var carry = 0   // shift applied to the current unit's start, in samples
         for index in selection {
             let unit = database.units[Int(index)]
             defer { previous = unit; previousIndex = Int(index) }
@@ -175,8 +192,7 @@ public struct Concatenator: Sendable {
                 let score = dot / max((energyA * energyB).squareRoot(), 1e-9)
                 if score > bestScore { bestScore = score; bestShift = shift }
             }
-            carry = bestShift
-            let begin = bStart + carry
+            let begin = bStart + bestShift
             let incoming = pool.floats(begin..<(begin + length))
             let fadeStart = out.count
             joins.append(fadeStart + length / 2); atBoundary.append(false)
@@ -187,12 +203,45 @@ public struct Concatenator: Sendable {
             for e in database.epochs(in: aEnd..<(aEnd + half)) { epochs.append(fadeStart + Int(e) - aEnd) }
             for e in database.epochs(in: (begin + half)..<(begin + length)) { epochs.append(fadeStart + Int(e) - begin) }
             let equalPower = equalPowerUnvoiced && voiced == nil
+            var leftGain: Float = 1, rightGain: Float = 1
+            if levelMatch > 0, a.right == unit.left,
+               a.right.isVowel || UnitSelector.sonorants.contains(a.right) {
+                // Avoid borrowing a release or attack from a neighboring phone.
+                let span = min(Int(0.012 * rate), fadeStart - boundaries[boundaries.count - 2],
+                               unit.boundary - begin, unit.end - begin)
+                if span >= max(1, Int(0.005 * rate)) {
+                    let right = pool.floats(begin..<(begin + span))
+                    (leftGain, rightGain) = Self.seamGains(out.suffix(span), right[...], share: levelMatch)
+                    let count = min(ramp, fadeStart - (joins.dropLast().last ?? 0))
+                    if count > 0, leftGain < 1 {
+                        for k in 0..<count {
+                            out[fadeStart - count + k] *= 1 + (leftGain - 1) * Float(k) / Float(count)
+                        }
+                    }
+                }
+            }
+            let correlation = min(1, max(0, bestScore))
             for k in 0..<length {
                 let w = 0.5 - 0.5 * cos(Float.pi * (Float(k) + 0.5) / Float(length))
-                out.append(equalPower ? tail[k] * (1 - w).squareRoot() + incoming[k] * w.squareRoot()
-                                      : tail[k] * (1 - w) + incoming[k] * w)
+                let x = tail[k] * leftGain, y = incoming[k] * rightGain
+                if adaptiveFade, a.right != .sil {
+                    // A linear blend of uncorrelated signals loses 3 dB at
+                    // its midpoint. Aligned periodic signals need no boost.
+                    let power = 1 - 2 * (1 - correlation) * w * (1 - w)
+                    out.append((x * (1 - w) + y * w) / power.squareRoot())
+                } else {
+                    out.append(equalPower ? x * (1 - w).squareRoot() + y * w.squareRoot()
+                                          : x * (1 - w) + y * w)
+                }
             }
+            let fadeEnd = out.count
             copy(begin + length, unit.end)
+            if rightGain < 1 {
+                let count = min(ramp, out.count - fadeEnd)
+                for k in 0..<count {
+                    out[fadeEnd + k] *= 1 + (rightGain - 1) * Float(count - k) / Float(count)
+                }
+            }
         }
         return Rendering(samples: out, epochs: epochs, unitStarts: starts, unitBoundaries: boundaries, joins: joins,
                          joinAtBoundary: atBoundary)

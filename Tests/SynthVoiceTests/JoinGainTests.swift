@@ -13,6 +13,36 @@ struct JoinGainTests {
 
     static func rms(_ x: ArraySlice<Float>) -> Float { (x.reduce(0) { $0 + $1 * $1 } / Float(x.count)).squareRoot() }
 
+    @Test func seamGainsOnlyAttenuateTheLouderRecording() {
+        let quiet: ArraySlice<Float> = [0.1, -0.1]
+        let loud: ArraySlice<Float> = [0.2, -0.2]
+        let silence: ArraySlice<Float> = [0, 0]
+        let (a, b) = Concatenator.seamGains(quiet, loud, share: 1)
+        #expect(a == 1 && abs(20 * log10(2 * b) - 1.5) < 0.001)
+        let (x, y) = Concatenator.seamGains(loud, quiet, share: 1)
+        #expect(x == b && y == a)
+        let (u, v) = Concatenator.seamGains(silence, loud, share: 1)
+        #expect(u == 1 && v == 1)
+    }
+
+    @Test func smoothSplicesKeepTimingAndLeaveContinuousAudioAlone() {
+        var database = ToyVoice.make()
+        let a = ToyVoice.tone(8_000, frequency: 200)
+        database.pool = PCMPool(samples: a + a.map { $0 / 2 })
+        var renderer = Concatenator(database: database)
+        let continuous = renderer.render([0, 1, 2])
+        let before = renderer.renderDetailed([1, 6])
+        renderer.levelMatch = 0.85
+        renderer.adaptiveFade = true
+        #expect(renderer.render([0, 1, 2]) == continuous)
+        let after = renderer.renderDetailed([1, 6])
+        #expect(after.joins == before.joins && after.samples.count == before.samples.count)
+        #expect(after.unitBoundaries == before.unitBoundaries && after.epochs == before.epochs)
+        #expect(Self.rms(after.samples[1_340..<1_500]) < Self.rms(before.samples[1_340..<1_500]))
+        #expect(after.samples.prefix(800) == before.samples.prefix(800))
+        #expect(after.samples.suffix(800) == before.samples.suffix(800))
+    }
+
     @Test func aLoudJoinIsBroughtDownToTheAllowance() {
         var samples = Self.stepped()
         Synthesizer.matchJoinGain(&samples, at: [4_000], share: 1, sampleRate: Self.rate)

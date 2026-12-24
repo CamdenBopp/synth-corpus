@@ -51,8 +51,20 @@ $V intonation-fit $D build/lts.plist build/voice/intonation.plist $LJ build/alig
 $V duration-fit $D build/lts.plist build/voice/durations.plist $LJ build/align/alignments.tsv
 $V break-fit $D build/lts.plist build/voice/breaks.plist $LJ build/align/alignments.tsv
 $V word-keys build/voice build/align/alignments.tsv
-$V say build/voice $D build/lts.plist "Hello there." -o hello.wav --set preset=1
+$V say build/voice $D build/lts.plist "Hello there." -o hello.wav --set preset=4
 ```
+
+The speech extension uses the balanced preset (`--set preset=4`). It favors
+voiced vowels in rising question endings, shortens quiet gaps at minor
+breaks and before long final K releases, and adjusts unusually loud
+sibilants and quiet interior words.
+
+The previous smooth preset (`--set preset=3`) matches
+levels across vowels and sonorants and adjusts the crossfade to the similarity
+of the two waveforms. The fluent preset (`--set preset=2`) uses the same
+recordings and timing without these changes. Both favor longer stretches of
+one recording and check pitch across consonants. Use `--set preset=1` for
+the original selection settings.
 
 The apps read the voice from `build/voice-bundle`: the voice directory plus
 `cmudict.dict`, `lts.plist`, and CMUdict's license as `cmudict-LICENSE`

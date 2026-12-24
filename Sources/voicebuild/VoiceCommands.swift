@@ -173,7 +173,11 @@ func takeOverrides(_ arguments: inout [String]) throws -> [(String, Float)] {
 func apply(_ overrides: [(String, Float)], to synthesizer: inout Synthesizer) throws {
     for (name, value) in overrides {
         switch name {
-        case "preset": if value != 0 { synthesizer.useApprovedSettings() }
+        case "preset":
+            if value == 4 { synthesizer.useBalancedSettings() }
+            else if value == 3 { synthesizer.useSmoothSettings() }
+            else if value == 2 { synthesizer.useFluentSettings() }
+            else if value != 0 { synthesizer.useApprovedSettings() }
         case "phoneticContext": synthesizer.selector.weights.phoneticContext = value
         case "phoneticContextManner": synthesizer.selector.weights.phoneticContextManner = value
         case "pitch": synthesizer.selector.weights.pitch = value
@@ -199,6 +203,7 @@ func apply(_ overrides: [(String, Float)], to synthesizer: inout Synthesizer) th
         case "joinGainMatch": synthesizer.joinGainMatch = value
         case "codaStopGain": synthesizer.codaStopGainDB = value
         case "otherWord": synthesizer.selector.weights.otherWord = value
+        case "outerContext": synthesizer.selector.weights.outerContext = value
         case "silenceInnerPauses": synthesizer.silenceInnerPauses = value != 0
         case "tailFall": synthesizer.selector.weights.tailFall = value
         case "tailFallTarget": synthesizer.selector.weights.tailFallTarget = value
@@ -221,10 +226,16 @@ func apply(_ overrides: [(String, Float)], to synthesizer: inout Synthesizer) th
         case "vVoiceBarTarget": synthesizer.selector.weights.vVoiceBarTarget = value
         case "zVoiceBarTarget": synthesizer.selector.weights.zVoiceBarTarget = value
         case "obstruentJoin": synthesizer.selector.weights.obstruentJoin = value
+        case "longVowel": synthesizer.selector.weights.longVowel = value
+        case "unvoicedVowelJoin": synthesizer.selector.weights.unvoicedVowelJoin = value
+        case "splice": synthesizer.selector.weights.splice = value
+        case "bridgePitch": synthesizer.selector.weights.bridgePitch = value
         case "joinPitch": synthesizer.selector.weights.joinPitch = value
         case "beam": synthesizer.selector.beam = Int(value)
         case "uvCrossfade": synthesizer.concatenator.unvoicedCrossfadeSeconds = Double(value)
         case "uvEqualPower": synthesizer.concatenator.equalPowerUnvoiced = value != 0
+        case "levelMatch": synthesizer.concatenator.levelMatch = value
+        case "adaptiveFade": synthesizer.concatenator.adaptiveFade = value != 0
         case "crossfade": synthesizer.concatenator.crossfadePeriods = Double(value)
         case "modify": synthesizer.modification.enabled = value != 0
         case "modPitchTolerance": synthesizer.modification.pitchToleranceSemitones = value
