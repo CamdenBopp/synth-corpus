@@ -48,6 +48,78 @@ func evaluateCommand(_ arguments: [String]) throws {
         save = URL(filePath: arguments[i + 1])
         arguments.removeSubrange(i...(i + 1))
     }
+    // --save-rate R speeds the saved audio up by R with the speech
+    // extension's time stretcher (VoiceOver sends 1.6), so fast speech can be
+    // recognised; the metrics still use the unstretched audio.
+    var saveRateOption = 1.0
+    if let i = arguments.firstIndex(of: "--save-rate") {
+        guard i + 1 < arguments.count, let r = Double(arguments[i + 1]), r > 0 else { throw UsageError() }
+        saveRateOption = r
+        arguments.removeSubrange(i...(i + 1))
+    }
+    // --pause-share P (with --save-rate) first removes share P of every
+    // pause inside the sentence, then stretches the rest by whatever rate
+    // keeps the total at 1 / R of the original: pauses shrink more than speech.
+    var pauseShareOption = 0.0
+    if let i = arguments.firstIndex(of: "--pause-share") {
+        guard i + 1 < arguments.count, let p = Double(arguments[i + 1]), (0..<1).contains(p) else { throw UsageError() }
+        pauseShareOption = p
+        arguments.removeSubrange(i...(i + 1))
+    }
+    // --consonant-rate C (with --save-rate R) speeds consonants up by only
+    // C and vowels and pauses by whatever keeps the sentence at 1 / R of
+    // its length (MACH1-style nonuniform compression).
+    var consonantRateOption = 0.0
+    if let i = arguments.firstIndex(of: "--consonant-rate") {
+        guard i + 1 < arguments.count, let c = Double(arguments[i + 1]), c >= 1 else { throw UsageError() }
+        consonantRateOption = c
+        arguments.removeSubrange(i...(i + 1))
+    }
+    // --suspect <gop.tsv.phones> <percentile> <weight>: penalise units whose
+    // source phones scored below that percentile in their own recording.
+    var suspect: (url: URL, percentile: Double, weight: Float)?
+    if let i = arguments.firstIndex(of: "--suspect") {
+        guard i + 3 < arguments.count, let p = Double(arguments[i + 2]), let w = Float(arguments[i + 3]) else { throw UsageError() }
+        suspect = (URL(filePath: arguments[i + 1]), p, w)
+        arguments.removeSubrange(i...(i + 3))
+    }
+    let stretcher = TimeStretcher()
+    let (saveRate, consonantRate, pauseShare) = (saveRateOption, consonantRateOption, pauseShareOption)
+    @Sendable func nonuniform(_ audio: MonoAudio, phones: [Phone], edges: [Int]) -> MonoAudio {
+        let n = audio.samples.count
+        let isConsonant = phones.map { !$0.isVowel && $0 != .sil }
+        var consonant = 0
+        for k in phones.indices where isConsonant[k] && k + 1 < edges.count { consonant += edges[k + 1] - edges[k] }
+        let target = Double(n) / saveRate, rest = Double(n - consonant)
+        let restOut = target - Double(consonant) / consonantRate
+        guard restOut > 0, rest / restOut >= 1 else { return stretcher.stretch(audio, rate: saveRate) }
+        let restRate = rest / restOut
+        var anchors: [(input: Int, output: Int)] = [(0, 0)]
+        var out = 0.0
+        for k in phones.indices where k + 1 < edges.count {
+            let a = min(edges[k], n), b = min(edges[k + 1], n)
+            guard b > a else { continue }
+            out += Double(b - a) / (isConsonant[k] ? consonantRate : restRate)
+            anchors.append((b, Int(out.rounded())))
+        }
+        if let last = anchors.last, last.input < n { anchors.append((n, Int((out + Double(n - last.input) / restRate).rounded()))) }
+        return stretcher.stretch(audio, anchors: anchors)
+    }
+    @Sendable func saved(_ audio: MonoAudio, inner: [Range<Int>] = []) -> MonoAudio {
+        guard saveRate != 1 else { return audio }
+        guard pauseShare > 0, !inner.isEmpty else { return stretcher.stretch(audio, rate: saveRate) }
+        var kept: [Float] = []
+        var from = 0
+        for span in inner.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            let cut = Int(Double(span.count) * pauseShare), start = span.lowerBound + (span.count - cut) / 2
+            guard cut > 0, start >= from else { continue }
+            kept += audio.samples[from..<start]; from = start + cut
+        }
+        kept += audio.samples[from...]
+        let target = Double(audio.samples.count) / saveRate
+        let rate = max(1, Double(kept.count) / target)
+        return stretcher.stretch(MonoAudio(samples: kept, sampleRate: audio.sampleRate), rate: rate)
+    }
     guard arguments.count == 6 else { throw UsageError() }
     let corpus = URL(filePath: arguments[3])
 
@@ -76,6 +148,13 @@ func evaluateCommand(_ arguments: [String]) throws {
     synthesizer.selector = UnitSelector(database: reduced)
     synthesizer.concatenator = Concatenator(database: reduced)
     try apply(overrides, to: &synthesizer)
+    if let suspect {
+        synthesizer.selector.unitPenalty = SuspectUnits.penalties(database: synthesizer.selector.database,
+            gopPhones: try String(contentsOf: suspect.url, encoding: .utf8),
+            alignments: try String(contentsOf: URL(filePath: arguments[4]), encoding: .utf8), percentile: suspect.percentile, weight: suspect.weight)
+        let n = synthesizer.selector.unitPenalty.filter { $0 > 0 }.count
+        print("suspect units: \(n) of \(synthesizer.selector.unitPenalty.count)")
+    }
     print("held out \(heldOut.count) utterances; voice keeps \(reduced.units.count) of \(full.units.count) units")
 
     let rate = full.sampleRate
@@ -137,6 +216,7 @@ func evaluateCommand(_ arguments: [String]) throws {
         if let external {
             guard let a = try? MonoAudio(contentsOf: external.wavs.appending(path: "\(id).wav")), let w = external.words[id] else { return }
             audio = a; spoken = w
+            if let save { try? saved(audio).write(to: save.appending(path: String(format: "%03d.wav", k + 1))) }
         } else {
             let result = synthesizer.synthesize(text)
             for (w, word) in result.words.enumerated() {
@@ -146,7 +226,12 @@ func evaluateCommand(_ arguments: [String]) throws {
             }
             audio = result.audio
             if let save {
-                try? audio.write(to: save.appending(path: String(format: "%03d.wav", k + 1)))
+                let inner = result.phones.indices.dropFirst().dropLast()
+                    .filter { result.phones[$0].phone == .sil && $0 + 1 < result.phoneEdges.count }
+                    .map { result.phoneEdges[$0]..<result.phoneEdges[$0 + 1] }
+                let fast = consonantRate > 0 && saveRate != 1
+                    ? nonuniform(audio, phones: result.phones.map(\.phone), edges: result.phoneEdges) : saved(audio, inner: inner)
+                try? fast.write(to: save.appending(path: String(format: "%03d.wav", k + 1)))
                 try? writeTimings(result, to: save, number: k + 1)
             }
             let frames = mfcc.features(audio)

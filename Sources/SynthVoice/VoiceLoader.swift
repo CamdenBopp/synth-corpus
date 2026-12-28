@@ -18,7 +18,12 @@ public enum VoiceLoader {
             do {
                 switch job {
                 case 0:
-                    let selector = UnitSelector(database: try VoiceFile.load(directory: voice))
+                    var selector = UnitSelector(database: try VoiceFile.load(directory: voice))
+                    let profile = voice.appending(path: "selection.bin")
+                    if FileManager.default.fileExists(atPath: profile.path) {
+                        selector.selectionProfile = try SelectionProfile(data: Data(contentsOf: profile),
+                                                                         database: selector.database)
+                    }
                     results.set { $0.selector = selector; $0.units = clock.now - begun }
                 case 1:
                     let lexicon = try Lexicon(contentsOf: lexiconURL)
@@ -35,6 +40,16 @@ public enum VoiceLoader {
         if let error = r.error { throw error }
         guard let selector = r.selector, let lexicon = r.lexicon, let lts = r.lts else { throw LoadError.incomplete }
         var synthesizer = Synthesizer(selector: selector, phonemizer: Phonemizer(lexicon: lexicon, letterToSound: lts))
+        if FileManager.default.fileExists(atPath: voice.appending(path: "early.bin").path) {
+            synthesizer.hybridTiming = try HybridTiming(directory: voice, original: selector.database)
+            // Optional and mapped only. Missing or truncated audio must not
+            // stop earlier presets from opening the original bundle.
+            let dry = voice.appending(path: "dry.pcm")
+            if let bytes = try? dry.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               bytes == selector.database.pool.count * 2 {
+                synthesizer.dryPool = try? PCMPool(mappedFrom: dry)
+            }
+        }
         // Optional: a learned intonation model beside the units (off until enabled).
         let intonationURL = voice.appending(path: "intonation.plist")
         if FileManager.default.fileExists(atPath: intonationURL.path) {

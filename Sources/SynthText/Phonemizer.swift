@@ -26,6 +26,9 @@ public struct Phonemizer: Sendable {
     /// ("vended" = vend + ed) or two known words ("coldbath"). Letter-to-
     /// sound drops stress and vowels on such words.
     public var morphology = false
+    /// Spell out an unknown word with no vowel letter ("mss", "pdf"), letter
+    /// by letter, instead of guessing a pronunciation for it.
+    public var spellVowelless = false
     /// Also tries two known words; off, only suffixes.
     public var compounds = false
 
@@ -90,8 +93,24 @@ public struct Phonemizer: Sendable {
         if morphology, let phones = morphological(word, depth: Self.morphologyDepth) {
             return PhonemizedWord(text: word, phones: phones, source: .morphology)
         }
+        if spellVowelless, let spelled = spelledOut(word) {
+            return PhonemizedWord(text: word, phones: spelled, source: .letterToSound)
+        }
         let phones = letterToSound.pronounce(word)
         return phones.isEmpty ? nil : PhonemizedWord(text: word, phones: phones, source: .letterToSound)
+    }
+
+    /// Letter names from the lexicon for a 2-to-5-letter word with no vowel letter.
+    func spelledOut(_ word: String) -> [StressedPhone]? {
+        let letters = word.lowercased().filter(\.isLetter)
+        guard (2...5).contains(letters.count), letters.count == word.filter({ $0 != "'" }).count,
+              !letters.contains(where: { "aeiouy".contains($0) }) else { return nil }
+        var phones: [StressedPhone] = []
+        for letter in letters {
+            guard let name = lexicon.pronunciations(of: String(letter)).first else { return nil }
+            phones += name
+        }
+        return phones
     }
 
     /// Suffixes, then compounds, nested at most this deep ("smashers").

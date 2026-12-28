@@ -37,7 +37,7 @@ final class VoiceEngine: @unchecked Sendable {
         do {
             var (s, timing) = try VoiceLoader.load(voice: directory, lexicon: directory.appending(path: "cmudict.dict"),
                                                    letterToSound: directory.appending(path: "lts.plist"))
-            s.useBalancedSettings()
+            if !s.useHybridSettings() { s.useConnectedSettings() }
             synthesizer = s
             log.info("voice loaded: \(s.selector.database.units.count) units in \(timing.total, privacy: .public) (units \(timing.units, privacy: .public), lexicon \(timing.lexicon, privacy: .public), letter-to-sound \(timing.letterToSound, privacy: .public)), footprint \(footprintMB() ?? -1, privacy: .public) MB")
             return s

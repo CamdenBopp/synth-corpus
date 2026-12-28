@@ -15,6 +15,8 @@ func printUsage() {
       Synthesizes text with unit selection.
     usage: voicebuild batch <voice dir> <cmudict.dict> <lts.plist> <sentences.txt> <out dir>
       Synthesizes one numbered WAV per line, loading the voice once.
+    usage: voicebuild gop <acoustic-model.plist> <out.tsv> --real <corpus dir> <alignments.tsv> <ids.txt>
+      Scores pronunciation for the selected recordings and their phones.
     usage: voicebuild lts <cmudict.dict> <out.plist>
       Trains letter-to-sound rules, prints held-out accuracy, saves the model.
     usage: voicebuild pitch [--reaper] [--frames] [--epochs] <audio file>...
@@ -158,6 +160,10 @@ case "chapters":
     do { try chaptersCommand(Array(arguments.dropFirst())) } catch {
         FileHandle.standardError.write(Data("usage: voicebuild chapters <voice dir> <alignments.tsv>\n".utf8))
         exit(1)
+    }
+case "gop":
+    do { try gopCommand(Array(arguments.dropFirst())) } catch {
+        FileHandle.standardError.write(Data("usage: voicebuild gop <acoustic-model.plist> <out.tsv> (<dir> [--ids eval.tsv] | --real <corpus dir> <alignments.tsv> <ids.txt>) (\(error))\n".utf8)); exit(2)
     }
 case "word-keys":
     do { try wordKeysCommand(Array(arguments.dropFirst())) } catch {

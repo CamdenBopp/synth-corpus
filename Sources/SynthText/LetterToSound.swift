@@ -27,6 +27,12 @@ public struct LetterToSound: Sendable, Codable {
     var tables: [[UInt64: Int32]]
 
     public var ruleCount: Int { tables.reduce(0) { $0 + $1.count } }
+    /// Repairs the two letter-to-sound faults that drop a syllable: a vowel
+    /// letter group with no vowel phone (weybridge -> W B R IH JH) backs off
+    /// to less specific contexts until one yields a vowel, and a final
+    /// "sm"/"sms" gets the schwa CMUdict gives "-ism" (paroxysms).
+    public var nucleusGuard = false
+    private enum CodingKeys: String, CodingKey { case labels, tables }
 
     // MARK: Letters
 
@@ -141,14 +147,64 @@ public struct LetterToSound: Sendable, Codable {
     /// Predicts a pronunciation. Letters outside a-z and apostrophe are skipped.
     public func pronounce(_ word: String) -> [StressedPhone] {
         let codes = Self.codes(word)
-        var phones: [StressedPhone] = []
-        for position in 0..<codes.count {
-            guard let label = predictLabel(codes, position, maxLevel: Self.levels.count - 1) else { continue }
-            for symbol in labels[Int(label)].split(separator: " ") {
-                if let phone = StressedPhone(arpabet: symbol) { phones.append(phone) }
+        var perLetter: [[StressedPhone]] = (0..<codes.count).map { position in
+            guard let label = predictLabel(codes, position, maxLevel: Self.levels.count - 1) else { return [] }
+            return phones(label)
+        }
+        if nucleusGuard {
+            for group in Self.vowelGroups(codes) where !group.flatMap({ perLetter[$0] }).contains(where: \.phone.isVowel) {
+                // Back off level by level, letter by letter, to the first vowel.
+                search: for level in stride(from: Self.levels.count - 2, through: 0, by: -1) {
+                    for position in group {
+                        if let label = predictLabel(codes, position, maxLevel: level),
+                           case let candidate = phones(label), candidate.contains(where: \.phone.isVowel) {
+                            perLetter[position] = candidate
+                            break search
+                        }
+                    }
+                }
             }
         }
-        return phones
+        var out = perLetter.flatMap { $0 }
+        if nucleusGuard, let m = Self.syllabicM(word.lowercased(), out) {
+            out.insert(StressedPhone(.AH, stress: 0), at: m)
+        }
+        return out
+    }
+
+    private func phones(_ label: Int32) -> [StressedPhone] {
+        labels[Int(label)].split(separator: " ").compactMap { StressedPhone(arpabet: $0) }
+    }
+
+    static let vowelCodes: Set<UInt64> = Set("aeiouy".compactMap { letterCode[$0] })
+
+    /// Runs of vowel letters that must carry a vowel sound: all but a silent
+    /// final "e" (also in final "es"/"ed" after a consonant) and a
+    /// consonantal "y" before a vowel.
+    static func vowelGroups(_ codes: [UInt64]) -> [[Int]] {
+        let e = letterCode["e"], y = letterCode["y"]
+        var groups: [[Int]] = [], current: [Int] = []
+        for (i, c) in codes.enumerated() {
+            let consonantalY = c == y && i + 1 < codes.count && vowelCodes.contains(codes[i + 1]) && current.isEmpty
+            if vowelCodes.contains(c) && !consonantalY { current.append(i) } else if !current.isEmpty { groups.append(current); current = [] }
+        }
+        if !current.isEmpty { groups.append(current) }
+        let n = codes.count
+        return groups.filter { g in
+            guard g.count == 1, codes[g[0]] == e, g[0] > 0 else { return true }
+            let silentFinal = g[0] == n - 1
+                || (g[0] == n - 2 && [letterCode["s"], letterCode["d"]].contains(codes[n - 1]))
+            return !silentFinal || groups.count == 1
+        }
+    }
+
+    /// Index before which a schwa belongs when the word ends in a
+    /// consonant + "m" (+ "s") but the phones end in S/Z M (Z).
+    static func syllabicM(_ word: String, _ phones: [StressedPhone]) -> Int? {
+        let tail = phones.suffix(word.hasSuffix("sms") ? 3 : 2).map(\.phone)
+        if word.hasSuffix("sm"), tail.count == 2, [.S, .Z].contains(tail[0]), tail[1] == .M { return phones.count - 1 }
+        if word.hasSuffix("sms"), tail.count == 3, [.S, .Z].contains(tail[0]), tail[1] == .M, tail[2] == .Z { return phones.count - 2 }
+        return nil
     }
 
     public static func evaluate(_ model: LetterToSound, lexicon: Lexicon, words: [String]) -> Evaluation {

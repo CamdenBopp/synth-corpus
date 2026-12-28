@@ -34,4 +34,46 @@ struct TimeStretchTests {
         let source = Fixtures.sine(frequency: 300, seconds: 0.2)
         #expect(stretcher.stretch(source, rate: 1) == source)
     }
+
+    @Test("Anchors on a straight line match the constant rate")
+    func straightAnchorsMatchRate() {
+        let source = Fixtures.sine(frequency: 170, seconds: 0.5)
+        let n = source.samples.count, m = Int((Double(n) / 1.6).rounded())
+        #expect(stretcher.stretch(source, anchors: [(0, 0), (n, m)]) == stretcher.stretch(source, rate: 1.6))
+    }
+
+    @Test("Each anchored span keeps its own length")
+    func anchoredSpansKeepTheirLengths() {
+        // A burst of noise between two tones: squeeze the tones 2x, keep the burst.
+        let rate = 22050.0, tone = Fixtures.sine(frequency: 150, seconds: 0.3).samples
+        var g = SystemRandomNumberGenerator()
+        let burst = (0..<2205).map { _ in Float.random(in: -0.5...0.5, using: &g) }
+        let source = MonoAudio(samples: tone + burst + tone, sampleRate: rate)
+        let t = tone.count, b = burst.count
+        let out = stretcher.stretch(source, anchors: [(0, 0), (t, t / 2), (t + b, t / 2 + b), (2 * t + b, t + b)]).samples
+        #expect(out.count == t + b)
+        // The burst sits where its anchors put it: loud there, tonal (lower peak) either side.
+        let peak = { (r: Range<Int>) in out[r].map(abs).max() ?? 0 }
+        let mid = (t / 2 + 300)..<(t / 2 + b - 300)
+        let rms = (out[mid].reduce(0) { $0 + $1 * $1 } / Float(mid.count)).squareRoot()
+        #expect(abs(rms - 0.2887) < 0.05, "burst rms \(rms)")
+        #expect(peak(400..<(t / 2 - 400)) < 1.05)
+    }
+}
+
+extension TimeStretchTests {
+    @Test func guideControlsOnlyFrameChoices() {
+        let guide = Fixtures.sine(frequency: 180, seconds: 0.3)
+        let signal = Fixtures.sine(frequency: 277, seconds: 0.3)
+        let baseline = stretcher.stretch(signal, rate: 1.6)
+        let result = stretcher.stretch(signal, rate: 1.6, guide: guide)
+        #expect(result.samples.count == baseline.samples.count)
+        #expect(result.samples != baseline.samples)
+        var silence = signal
+        silence.samples = signal.samples.map { _ in 0 }
+        #expect(stretcher.stretch(silence, rate: 1.6, guide: guide).samples.allSatisfy { $0 == 0 })
+        var wrong = guide
+        wrong.samples.removeLast()
+        #expect(stretcher.stretch(signal, rate: 1.6, guide: wrong) == baseline)
+    }
 }

@@ -89,10 +89,11 @@ func sayCommand(_ arguments: [String]) throws {
     var (synthesizer, timing) = try VoiceLoader.load(voice: URL(filePath: arguments[0]), lexicon: URL(filePath: arguments[1]),
                                                      letterToSound: URL(filePath: arguments[2]))
     try apply(overrides, to: &synthesizer)
-    let database = synthesizer.selector.database
     let loaded = clock.now
     print("load: units \(timing.units), lexicon \(timing.lexicon), letter-to-sound \(timing.letterToSound), total \(timing.total)")
     let result = synthesizer.synthesize(arguments[3])
+    let active = synthesizer.selector(for: result.timing)
+    let database = active.database
     let done = clock.now
     try result.audio.write(to: URL(filePath: arguments[o + 1]))
     let joins = zip(result.selection.units.dropFirst(), result.selection.units).filter { pair in
@@ -112,11 +113,13 @@ func sayCommand(_ arguments: [String]) throws {
     if arguments.contains("--prosody") {
         // One line per phone: length before and after modification, and the
         // measured F0 (from epoch spacing) with the mean planned shift.
-        let rendering = synthesizer.concatenator.renderDetailed(result.selection.units)
+        var renderer = synthesizer.concatenator
+        renderer.database = database
+        let rendering = renderer.renderDetailed(result.selection.units)
         var planner = synthesizer.modification
         planner.enabled = true
-        if let plan = planner.plan(rendering, phones: result.phones, contour: synthesizer.selector.contour,
-                                     durations: synthesizer.selector.durations, sampleRate: database.sampleRate) {
+        if let plan = planner.plan(rendering, phones: result.phones, contour: active.contour,
+                                     durations: active.durations, sampleRate: database.sampleRate) {
             let edges = [0] + rendering.unitBoundaries + [rendering.samples.count]
             let ms = { (samples: Int) in Int((Double(samples) / database.sampleRate * 1000).rounded()) }
             var stretched = 0, shifted = 0
@@ -128,7 +131,7 @@ func sayCommand(_ arguments: [String]) throws {
                 let (before, after) = plan.lengths[k]
                 if before != after { stretched += 1 }
                 if abs(shift) > 0.05 { shifted += 1 }
-                let target = k < rendering.unitStarts.count ? phone.position.flatMap { synthesizer.selector.contour.target($0, riseScale: planner.questionRiseScale) }.map { String(Int($0)) } ?? "-" : "-"
+                let target = k < rendering.unitStarts.count ? phone.position.flatMap { active.contour.target($0, riseScale: planner.questionRiseScale) }.map { String(Int($0)) } ?? "-" : "-"
                 print("\(phone.phone)\(phone.stress.map(String.init) ?? "")\t\(ms(before))->\(ms(after)) ms\tF0 \(f0) target \(target)\tshift \(String(format: "%+.1f", shift)) st")
             }
             print("prosody: \(stretched) of \(result.phones.count) phones change length, \(shifted) shift pitch")
@@ -142,7 +145,7 @@ func sayCommand(_ arguments: [String]) throws {
         let hz = { (f: Float?) in f.map { String(Int($0.rounded())) } ?? "-" }
         var previous: DiphoneUnit?
         let targets = DiphoneTarget.sequence(result.phones)
-        let contour = synthesizer.selector.contour
+        let contour = active.contour
         for (k, index) in result.selection.units.enumerated() {
             let u = database.units[Int(index)]
             let joined = previous.map { u.follows($0) } ?? false
@@ -169,19 +172,46 @@ func takeOverrides(_ arguments: inout [String]) throws -> [(String, Float)] {
     return overrides
 }
 
+enum HybridTimingError: Error { case missingTables, missingDryPool }
+
 /// Overrides selector weights for tuning; an unknown name is a usage error.
-func apply(_ overrides: [(String, Float)], to synthesizer: inout Synthesizer) throws {
+func apply(_ overrides: [(String, Float)], to synthesizer: inout Synthesizer, rate: Double = 1) throws {
     for (name, value) in overrides {
         switch name {
+        case "decayReduction":
+            guard (0...1).contains(value) else { throw UsageError() }
+            synthesizer.decayReduction = value
         case "preset":
-            if value == 4 { synthesizer.useBalancedSettings() }
+            if value == 13 { synthesizer.useCadenceSettings(rate: rate) }
+            else if value == 12 { synthesizer.useFlowSettings() }
+            else if value == 11 { synthesizer.useClaritySettings() }
+            else if value == 10 {
+                guard synthesizer.useFocusedSettings() else { throw HybridTimingError.missingDryPool }
+            } else if value == 9 {
+                guard synthesizer.useDrySettings() else { throw HybridTimingError.missingDryPool }
+            } else if value == 8 {
+                guard synthesizer.useRefinedSettings() else { throw HybridTimingError.missingTables }
+            } else if value == 7 {
+                guard synthesizer.useHybridSettings() else { throw HybridTimingError.missingTables }
+            } else if value == 6 { synthesizer.useConnectedSettings() }
+            else if value == 5 { synthesizer.useContextualSettings() }
+            else if value == 4 { synthesizer.useBalancedSettings() }
             else if value == 3 { synthesizer.useSmoothSettings() }
             else if value == 2 { synthesizer.useFluentSettings() }
             else if value != 0 { synthesizer.useApprovedSettings() }
+        case "adaptiveConsonants": synthesizer.adaptiveConsonants = value != 0
+        case "onsetContext": synthesizer.selector.weights.onsetContext = value
+        case "liquidTiming": synthesizer.selector.weights.liquidTiming = value
+        case "protectFricativeOnsets": synthesizer.concatenator.protectFricativeOnsets = value != 0
+        case "recordedRun": synthesizer.selector.weights.recordedRun = value
+        case "groupedProsody": synthesizer.groupedProsody = value != 0
+        case "unitQuality": synthesizer.selector.weights.unitQuality = value
+        case "learnedJoin": synthesizer.selector.weights.learnedJoin = value
         case "phoneticContext": synthesizer.selector.weights.phoneticContext = value
         case "phoneticContextManner": synthesizer.selector.weights.phoneticContextManner = value
         case "pitch": synthesizer.selector.weights.pitch = value
         case "pitchTolerance": synthesizer.selector.weights.pitchTolerance = value
+        case "questionRiseWeight": synthesizer.selector.weights.questionRiseWeight = value
         case "questionTolerance": synthesizer.selector.weights.questionTolerance = value
         case "unvoicedPitchMiss": synthesizer.selector.weights.unvoicedPitchMiss = value
         case "duration": synthesizer.selector.weights.duration = value
@@ -189,27 +219,44 @@ func apply(_ overrides: [(String, Float)], to synthesizer: inout Synthesizer) th
         case "intonation":
             guard value == 0 || synthesizer.intonation != nil else { throw UsageError() }
             synthesizer.useIntonationModel = value != 0
+        case "continuity": synthesizer.selector.weights.continuity = value != 0
         case "join": synthesizer.selector.weights.join = value
         case "joinContext":
             synthesizer.selector.weights.joinContext = value
             if value > 0, synthesizer.selector.joinContext == nil { synthesizer.selector.joinContext = JoinContext.compute(synthesizer.selector.database) }
         case "phoneScaledJoin": synthesizer.selector.weights.phoneScaledJoin = value != 0
         case "fricativeBoundaryJoins":
-            synthesizer.concatenator.boundaryJoinPhones = value == 0 ? [] : value == 2 ? [.S, .SH, .F, .TH, .P, .T, .K] : value == 3 ? [.S, .SH, .F, .TH, .HH] : [.S, .SH, .F, .TH]
+            synthesizer.concatenator.boundaryJoinPhones = value == 0 ? [] : value == 2 ? [.S, .SH, .F, .TH, .P, .T, .K] : value == 3 ? [.S, .SH, .F, .TH, .HH] : value == 4 ? [.S, .SH, .F, .TH, .M, .N, .NG] : [.S, .SH, .F, .TH]
         case "coupling": synthesizer.concatenator.couplingSearchSeconds = Double(value)
         case "joinLocation": synthesizer.selector.weights.joinLocation = value
         case "tailPitch": synthesizer.selector.weights.tailPitch = value
         case "silenceEdges": synthesizer.silenceEdges = value != 0
         case "joinGainMatch": synthesizer.joinGainMatch = value
+        case "clarityRate": synthesizer.clarityRate = Double(value)
+        case "codaVoicing": synthesizer.selector.weights.codaVoicing = value
         case "codaStopGain": synthesizer.codaStopGainDB = value
+        case "codaSet":
+            // 1: D T (default); 2: every stop; 3: every stop and S Z; 4: D T S Z.
+            let stops: Set<Phone> = [.P, .B, .T, .D, .K, .G]
+            switch value {
+            case 2: synthesizer.codaGainPhones = stops
+            case 3: synthesizer.codaGainPhones = stops.union([.S, .Z])
+            case 4: synthesizer.codaGainPhones = [.D, .T, .S, .Z]
+            default: synthesizer.codaGainPhones = [.D, .T]
+            }
         case "otherWord": synthesizer.selector.weights.otherWord = value
         case "outerContext": synthesizer.selector.weights.outerContext = value
+        case "outerContext3": synthesizer.selector.weights.outerContext3 = value
+        case "laxVowelJoin": synthesizer.selector.weights.laxVowelJoin = value
+        case "measuredJoinLocation": synthesizer.selector.weights.measuredJoinLocation = value
         case "silenceInnerPauses": synthesizer.silenceInnerPauses = value != 0
         case "tailFall": synthesizer.selector.weights.tailFall = value
         case "tailFallTarget": synthesizer.selector.weights.tailFallTarget = value
         case "joinNucleusOnly": synthesizer.selector.weights.joinLocationNucleusOnly = value != 0
         case "smoothJoins": synthesizer.modification.smoothJoinPitch = value != 0
         case "morphology": synthesizer.phonemizer.morphology = value != 0
+        case "spellVowelless": synthesizer.phonemizer.spellVowelless = value != 0
+        case "nucleusGuard": synthesizer.phonemizer.letterToSound.nucleusGuard = value != 0
         case "theBeforeVowel": synthesizer.phonemizer.theBeforeVowel = value != 0
         case "spectralSmoothing":   // half-width in ms; 0 = off
             synthesizer.joinSmoother = value > 0 ? JoinSmoother(halfWidth: Int(Double(value) / 1000 * synthesizer.selector.database.sampleRate)) : nil
@@ -226,6 +273,16 @@ func apply(_ overrides: [(String, Float)], to synthesizer: inout Synthesizer) th
         case "vVoiceBarTarget": synthesizer.selector.weights.vVoiceBarTarget = value
         case "zVoiceBarTarget": synthesizer.selector.weights.zVoiceBarTarget = value
         case "obstruentJoin": synthesizer.selector.weights.obstruentJoin = value
+        case "spectralTarget", "spectralJoin":
+            if value > 0 { synthesizer.selector.prepareAcousticTargets() }
+            if name == "spectralTarget" { synthesizer.selector.weights.spectralTarget = value }
+            else { synthesizer.selector.weights.spectralJoin = value }
+        case "wordEdges": synthesizer.selector.weights.wordEdges = value
+        case "articulation": synthesizer.selector.weights.articulation = value
+        case "contrast":
+            if value > 0 { synthesizer.selector.prepareContrast() }
+            synthesizer.selector.weights.contrast = value
+        case "shortNucleus": synthesizer.selector.weights.shortNucleus = value
         case "longVowel": synthesizer.selector.weights.longVowel = value
         case "unvoicedVowelJoin": synthesizer.selector.weights.unvoicedVowelJoin = value
         case "splice": synthesizer.selector.weights.splice = value
@@ -235,6 +292,9 @@ func apply(_ overrides: [(String, Float)], to synthesizer: inout Synthesizer) th
         case "uvCrossfade": synthesizer.concatenator.unvoicedCrossfadeSeconds = Double(value)
         case "uvEqualPower": synthesizer.concatenator.equalPowerUnvoiced = value != 0
         case "levelMatch": synthesizer.concatenator.levelMatch = value
+        case "wordPitchSmoothing": synthesizer.wordPitchSmoothing = Double(value)
+        case "bidirectionalSearch": synthesizer.concatenator.bidirectionalSearch = value != 0
+        case "phonemeFades": synthesizer.concatenator.phonemeFades = value != 0
         case "adaptiveFade": synthesizer.concatenator.adaptiveFade = value != 0
         case "crossfade": synthesizer.concatenator.crossfadePeriods = Double(value)
         case "modify": synthesizer.modification.enabled = value != 0
@@ -271,11 +331,11 @@ func batchCommand(_ arguments: [String]) throws {
     let overrides = try takeOverrides(&arguments)
     let reportEndings = arguments.contains("--endings")
     arguments.removeAll { $0 == "--endings" }
+    // --phones writes NNN.phones.tsv beside each file: phone, word index,
+    // start and end in seconds.
     // Trace one row per selected diphone back to the alignment file.
     let trace = arguments.contains("--trace")
     arguments.removeAll { $0 == "--trace" }
-    // --phones writes NNN.phones.tsv beside each file: phone, word index,
-    // start and end in seconds.
     let writePhones = arguments.contains("--phones")
     arguments.removeAll { $0 == "--phones" }
     // --rate R stretches each file the way the speech extension does for a
@@ -286,15 +346,15 @@ func batchCommand(_ arguments: [String]) throws {
         speakingRate = value
         arguments.removeSubrange(r...(r + 1))
     }
-    let stretcher = TimeStretcher()
+    let showTiming = arguments.contains("--timing")
+    arguments.removeAll { $0 == "--timing" }
     guard arguments.count == 5 else { throw UsageError() }
     var (synthesizer, _) = try VoiceLoader.load(voice: URL(filePath: arguments[0]), lexicon: URL(filePath: arguments[1]),
                                                 letterToSound: URL(filePath: arguments[2]))
-    try apply(overrides, to: &synthesizer)
+    try apply(overrides, to: &synthesizer, rate: speakingRate)
     var deviations: [Float] = []
     var durationDeviations: [Float] = []
     var vowelEdges = 0, unvoicedVowelEdges = 0
-    let database = synthesizer.selector.database
     let output = URL(filePath: arguments[4])
     try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
     let lines = try String(contentsOf: URL(filePath: arguments[3]), encoding: .utf8).split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -303,8 +363,11 @@ func batchCommand(_ arguments: [String]) throws {
     var diagnostics: [String] = []
     let elapsed = try clock.measure {
         for (i, line) in lines.enumerated() {
-            let result = synthesizer.synthesize(String(line))
-            let audio = speakingRate == 1 ? result.audio : stretcher.stretch(result.audio, rate: speakingRate)
+            let result = synthesizer.synthesize(String(line), includeRateGuide: speakingRate != 1)
+            let active = synthesizer.selector(for: result.timing)
+            let database = active.database
+            if showTiming { print(i+1, result.timing.rawValue) }
+            let audio = synthesizer.audio(result, atRate: speakingRate)
             try audio.write(to: output.appending(path: String(format: "%03d.wav", i + 1)))
             if trace {
                 var rows = ["leftIndex\tutterance\tposition\tleft\tright\tcontinued\tleftWord\trightWord"]
@@ -328,8 +391,8 @@ func batchCommand(_ arguments: [String]) throws {
             units += result.selection.units.count
             joins += zip(result.selection.units.dropFirst(), result.selection.units).filter { !database.units[Int($0.0)].follows(database.units[Int($0.1)]) }.count
             diagnostics += result.selection.diagnostics.map { "\(i + 1): \($0)" }
-            deviations += synthesizer.selector.pitchDeviations(result.selection.units, DiphoneTarget.sequence(result.phones))
-            durationDeviations += synthesizer.selector.durationDeviations(result.selection.units, DiphoneTarget.sequence(result.phones))
+            deviations += active.pitchDeviations(result.selection.units, DiphoneTarget.sequence(result.phones))
+            durationDeviations += active.durationDeviations(result.selection.units, DiphoneTarget.sequence(result.phones))
             if reportEndings {
                 print(String(format: "ending %+.1f st\t%@", endingMovement(result, database), String(line)))
                 print(String(format: "audio ending %+.1f st\t%@", audioEndingMovement(result.audio), String(line)))

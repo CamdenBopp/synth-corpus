@@ -26,7 +26,21 @@ public struct Synthesizer: Sendable {
 
     /// Pause lengths in seconds by phrase ending.
     public var pauses: [PhraseBreak: Double] = [.none: 0, .minor: 0.25, .major: 0.5, .question: 0.5]
+    var hybridTiming: HybridTiming?
+    var hybridEnabled = false
+    var refineVoice = false
+    var dryPool: PCMPool?
+    var dryEnabled = false
+    var focusDecay = false
+    /// Maximum fractional reduction of fading low-band amplitude.
+    public var decayReduction: Float = 0
     private var balancePhrases = false
+    /// Fraction of the excess pitch step to smooth at a voiced word join.
+    public var wordPitchSmoothing: Double = 0
+    public var clarityRate: Double = 0
+    var flowEnabled = false
+    public var adaptiveConsonants = false
+    public var groupedProsody = false
     public var leadingPause = 0.1
     public var trailingPause = 0.3
     /// Ends the audio on true silence of `trailingPause`: corpus units end
@@ -54,6 +68,8 @@ public struct Synthesizer: Sendable {
     /// 11.6 dB under the phone before, ours 12.5 dB (820 held-out
     /// sentences); recognition is best at 3 dB.
     public var codaStopGainDB: Float = 0
+    /// The word-final phones `codaStopGainDB` raises.
+    public var codaGainPhones: Set<Phone> = [.D, .T]
     public static let joinGainAllowanceDB: Float = 1.5
     public static let joinGainWindowSeconds = 0.015
     public static let joinGainRampSeconds = 0.04
@@ -65,9 +81,38 @@ public struct Synthesizer: Sendable {
     /// models the voice lacks stay off rather than failing.
     public mutating func useApprovedSettings() {
         // Switching back from the fluent preset restores the original costs.
+        hybridEnabled = false
+        refineVoice = false
+        dryEnabled = false
+        focusDecay = false
+        decayReduction = 0
+        wordPitchSmoothing = 0
         balancePhrases = false
         let defaults = UnitSelector.Weights()
+        selector.weights.questionRiseWeight = 1
         selector.weights.questionVoicing = defaults.questionVoicing
+        selector.weights.codaVoicing = defaults.codaVoicing
+        if selector.weights.spectralTarget > 0 {
+            selector.weights.join = defaults.join
+            selector.weights.unvoicedPitchMiss = defaults.unvoicedPitchMiss
+            selector.beam = 40
+        }
+        flowEnabled = false
+        adaptiveConsonants = false
+        selector.weights.unitQuality = 0
+        selector.weights.learnedJoin = 0
+        selector.weights.recordedRun = 0
+        selector.weights.onsetContext = 0
+        selector.weights.liquidTiming = 0
+        concatenator.protectFricativeOnsets = false
+        groupedProsody = false
+        clarityRate = 0
+        selector.weights.spectralTarget = 0
+        selector.weights.spectralJoin = 0
+        selector.weights.wordEdges = 0
+        selector.weights.articulation = 0
+        selector.weights.contrast = 0
+        selector.weights.shortNucleus = 0
         selector.weights.longVowel = defaults.longVowel
         selector.weights.unvoicedVowelJoin = defaults.unvoicedVowelJoin
         selector.weights.splice = defaults.splice
@@ -86,6 +131,8 @@ public struct Synthesizer: Sendable {
         // Charge join placement only in stressed vowels and diphthongs:
         // four held-out folds (820 utterances) 654 to 618 errors.
         selector.weights.joinLocationNucleusOnly = true
+        concatenator.bidirectionalSearch = false
+        concatenator.phonemeFades = false
         concatenator.adaptiveFade = false
         concatenator.levelMatch = 0
         concatenator.boundaryJoinPhones = [.S, .SH, .F, .TH]
@@ -133,6 +180,17 @@ public struct Synthesizer: Sendable {
         balancePhrases = true
     }
 
+    public mutating func useContextualSettings() {
+        useBalancedSettings()
+        concatenator.bidirectionalSearch = true
+        concatenator.phonemeFades = true
+    }
+
+    public mutating func useConnectedSettings() {
+        useContextualSettings()
+        wordPitchSmoothing = 0.85
+    }
+
     public static let approvedIntonationSpread: Float = 2
     public static let approvedPitchTolerance: Float = 2
     public static let approvedJoinLocation: Float = 0.5
@@ -142,7 +200,8 @@ public struct Synthesizer: Sendable {
     /// Four held-out folds: 0 579 errors, 0.5 571, 1 548, 1.5 542, 2 558.
     /// No effect without the voice's wordkeys.bin.
     public static let approvedOtherWord: Float = 1.5
-    /// Weigh the second neighboring phone on each side of a diphone.
+    /// Context cost for phones two positions away. This reduced vowel
+    /// lengthening in the listening test for "double tap".
     public static let approvedOuterContext: Float = 1
     public static let approvedVVoiceBarTarget: Float = 0.2
 
@@ -157,6 +216,9 @@ public struct Synthesizer: Sendable {
     }
 
     public struct Result: Sendable {
+        /// Only populated when requested for rate conversion on preset 10.
+        public var rateGuide: MonoAudio?
+        public var timing: TimingChoice
         public var audio: MonoAudio
         public var phones: [TargetPhone]
         public var selection: UnitSelector.Selection
@@ -203,7 +265,21 @@ public struct Synthesizer: Sendable {
         }
         if phones.last?.phone != .sil { phones.append(TargetPhone(phone: .sil, pause: trailingPause)); endings.append(.none) }
         Self.assignPhrasePositions(&phones, endings: endings)
-        if useIntonationModel, let intonation { Self.assignModelTargets(&phones, intonation.targets(phrases, spreadScale: intonationSpread)) }
+        if useIntonationModel, let intonation {
+            let hz = groupedProsody ? intonation.groupedTargets(phrases, spread: intonationSpread)
+                                     : intonation.targets(phrases, spreadScale: intonationSpread)
+            Self.assignModelTargets(&phones, hz)
+        }
+        if refineVoice {
+            // Compress unusually high accents toward the speaker's own
+            // range without changing the yes/no terminal rule.
+            let knee = selector.medianF0 * 1.32
+            for i in phones.indices {
+                guard let p = phones[i].position, !p.question,
+                      let hz = p.modelHz, hz > knee else { continue }
+                phones[i].position?.modelHz = knee + (hz - knee) * 0.35
+            }
+        }
         if useDurationPredictor, let durationPredictor {
             Self.assignExpectedLengths(&phones, durationPredictor.samples(phrases, rate: selector.database.sampleRate))
         }
@@ -284,14 +360,52 @@ public struct Synthesizer: Sendable {
     /// `phrases` split at predicted breaks when that is enabled.
     public func phrased(_ phrases: [PhonemizedPhrase]) -> [PhonemizedPhrase] {
         guard usePhraseBreaks, let phraseBreaks else { return phrases }
+        if groupedProsody {
+            // Short prompts depend on punctuation. For longer prose require
+            // stronger evidence, with at least five words either side.
+            var model = phraseBreaks
+            model.threshold = max(0.45, model.threshold)
+            return model.apply(phrases, minimumWords: 5)
+        }
         return phraseBreaks.apply(phrases)
     }
 
     public func synthesize(_ text: String) -> Result {
-        let phrases = phrased(phonemizer.phonemize(text))
+        synthesize(text, includeRateGuide: false)
+    }
+
+    public func synthesize(_ text: String, includeRateGuide: Bool) -> Result {
+        var phrases = phrased(phonemizer.phonemize(text))
+        if refineVoice { Self.clarifyPrefix(&phrases) }
+        if flowEnabled { Self.compoundStress(&phrases) }
         var minor: [Int] = []
         let phones = targetPhones(phrases, minor: &minor)
-        let selection = selector.select(DiphoneTarget.sequence(phones))
+        let targets = DiphoneTarget.sequence(phones)
+        var timing: TimingChoice = hybridEnabled
+            ? Self.preferredTiming(phones, hasMinorBreak: !minor.isEmpty, earlyHiatus: refineVoice) : .original
+        // A voiced ending carries a wh-question's fall. Keep the earlier
+        // cuts for voiceless endings so the preceding consonants stay clear.
+        if refineVoice, let last = phrases.last, last.ending == .question,
+           Self.pitchEnding(last) == .major, let end = last.words.last?.phones.last?.phone,
+           !UnitSelector.voiceless.contains(end), end != .T {
+            timing = .original
+        }
+        var selector = self.selector(for: timing)
+        var selection = selector.select(targets)
+        if timing != .original {
+            let excess = Self.terminalExcess(selection, phones: phones, using: selector)
+            if excess > 0 {
+                let original = self.selector(for: .original)
+                let fallback = original.select(targets)
+                if fallback.diagnostics.isEmpty && Self.terminalExcess(fallback, phones: phones, using: original) < excess {
+                    timing = .original
+                    selector = original
+                    selection = fallback
+                }
+            }
+        }
+        var concatenator = self.concatenator
+        if timing != .original || dryEnabled { concatenator.database = selector.database }
         let rendering = concatenator.renderDetailed(selection.units)
         var samples = rendering.samples
         var edges = [0] + rendering.unitBoundaries + [samples.count]
@@ -311,6 +425,12 @@ public struct Synthesizer: Sendable {
             edges = modified.phoneEdges
         case .failure(let reason): skipped = reason
         }
+        if wordPitchSmoothing > 0, !modification.enabled, selection.diagnostics.isEmpty,
+           edges.count == phones.count + 1 {
+            Self.smoothWordPitch(&samples, phones: phones, edges: edges, joinUnits: joinUnits,
+                                 centres: rendering.joins, rate: selector.database.sampleRate,
+                                 strength: wordPitchSmoothing)
+        }
         if let joinSmoother {
             let midPhone = joins.indices.filter { !(rendering.joinAtBoundary.indices.contains($0) && rendering.joinAtBoundary[$0]) }
             joinSmoother.apply(&samples, at: midPhone.map { joins[$0] })
@@ -318,8 +438,8 @@ public struct Synthesizer: Sendable {
         if joinGainMatch > 0 {
             Self.matchJoinGain(&samples, at: joins, share: joinGainMatch, sampleRate: selector.database.sampleRate)
         }
-        if codaStopGainDB != 0 {
-            let finals = Self.wordFinalStops(phones.map { ($0.phone, $0.word) })
+        if codaStopGainDB != 0 && !adaptiveConsonants {
+            let finals = Self.wordFinalStops(phones.map { ($0.phone, $0.word) }, of: codaGainPhones)
             Self.applyGain(&samples, spans: finals.compactMap { k in k + 1 < edges.count ? edges[k]..<edges[k + 1] : nil },
                            db: codaStopGainDB, rampSeconds: Self.codaStopRampSeconds, sampleRate: selector.database.sampleRate)
         }
@@ -340,9 +460,30 @@ public struct Synthesizer: Sendable {
             let rate = selector.database.sampleRate
             Self.balanceConsonants(&samples, phones: phones, edges: edges, rate: rate)
             Self.trimStopClosures(&samples, edges: &edges, joins: &joins, phones: phones, rate: rate)
-            Self.trimQuietBreaks(&samples, edges: &edges, joins: &joins, minor: minor, rate: rate)
+            Self.trimQuietBreaks(&samples, edges: &edges, joins: &joins, minor: minor, rate: rate, keepSeconds: refineVoice || groupedProsody ? 0.075 : 0.11, allowPartial: selector.weights.spectralTarget > 0)
+            if flowEnabled {
+                Self.compactQuietPauses(&samples, edges: &edges, joins: &joins, phones: phones, rate: rate)
+            }
+            if refineVoice { Self.balanceVoice(&samples, phones: phones, edges: edges, rate: rate) }
         }
-        return Result(audio: MonoAudio(samples: samples, sampleRate: selector.database.sampleRate),
+        if adaptiveConsonants, selection.diagnostics.isEmpty {
+            Self.shapeConsonants(&samples, phones: phones, edges: edges,
+                                 rate: selector.database.sampleRate, maximumBoost: codaStopGainDB)
+        }
+        if decayReduction > 0, selection.diagnostics.isEmpty {
+            Self.reduceDecay(&samples, phones: phones, edges: edges, rate: selector.database.sampleRate,
+                             strength: decayReduction)
+        }
+        var rateGuide: MonoAudio?
+        if focusDecay && includeRateGuide {
+            // Match preset 9's frame choices even when the small change in
+            // tail energy would otherwise move or skip a consonant.
+            var guide = samples
+            RoomReduction.apply(&guide)
+            rateGuide = MonoAudio(samples: guide, sampleRate: selector.database.sampleRate)
+        }
+        if dryEnabled { RoomReduction.apply(&samples, focused: focusDecay) }
+        return Result(rateGuide: rateGuide, timing: timing, audio: MonoAudio(samples: samples, sampleRate: selector.database.sampleRate),
                       phones: phones, selection: selection, words: phrases.flatMap(\.words),
                       phoneEdges: edges, joins: joins, joinAtBoundary: rendering.joinAtBoundary,
                       joinPhones: joinUnits.map { phones[$0].phone }, modificationSkipped: skipped)
@@ -411,9 +552,9 @@ public struct Synthesizer: Sendable {
     static let codaStopRampSeconds = 0.005
 
     /// Indices of phones that are D or T and the last phone of their word.
-    static func wordFinalStops(_ phones: [(phone: Phone, word: Int?)]) -> [Int] {
+    static func wordFinalStops(_ phones: [(phone: Phone, word: Int?)], of set: Set<Phone> = [.D, .T]) -> [Int] {
         phones.indices.filter { k in
-            [.D, .T].contains(phones[k].phone) && phones[k].word != nil
+            set.contains(phones[k].phone) && phones[k].word != nil
                 && (k + 1 == phones.count || phones[k + 1].word != phones[k].word)
         }
     }
@@ -496,14 +637,21 @@ extension Synthesizer {
     /// Remove only quiet space from the middle of minor breaks. Preserve
     /// audible breaths, releases, onsets and the alignment of all later units.
     static func trimQuietBreaks(_ samples: inout [Float], edges: inout [Int], joins: inout [Int],
-                                minor: [Int], rate: Double) {
-        let keep = Int(rate * 0.11), fade = Int(rate * 0.005)
+                                minor: [Int], rate: Double, keepSeconds: Double = 0.11, allowPartial: Bool = false) {
+        let keep = Int(rate * keepSeconds), fade = Int(rate * 0.005)
         guard fade > 0 else { return }
         for i in minor.reversed() where i > 0 && i + 2 < edges.count {
             let extra = edges[i + 1] - edges[i] - keep
             guard extra > fade else { continue }
             let cut = edges[i] + keep / 2
-            let end = cut + extra
+            var end = cut + extra
+            // Preserve an off-centre onset or breath. Trim only leading quiet
+            // space when one audible sample would veto the entire repair.
+            if allowPartial, extra > 2 * fade,
+               let onset = samples[cut..<(end + fade)].firstIndex(where: { abs($0) >= 0.008 }) {
+                end = min(end, onset - fade)
+                guard end - cut > fade else { continue }
+            }
             removeQuietInterval(&samples, edges: &edges, joins: &joins, cut: cut, end: end, fade: fade)
         }
     }
@@ -527,6 +675,37 @@ extension Synthesizer {
         }
     }
 
+    /// Long chunks of recorded silence make response time and pacing
+    /// depend on where in a book a unit happened to come from. Remove
+    /// only verified quiet samples, keeping breaths and releases in place.
+    static func compactQuietPauses(_ samples: inout [Float], edges: inout [Int], joins: inout [Int],
+                                   phones: [TargetPhone], rate: Double) {
+        guard rate >= 8000, phones.count >= 3, edges.count == phones.count + 1,
+              edges.first == 0, edges.last == samples.count,
+              zip(edges, edges.dropFirst()).allSatisfy({ $0 <= $1 }) else { return }
+        let fade = Int(0.005 * rate)
+        for i in phones.indices.reversed() where phones[i].phone == .sil {
+            let initial = i == 0, last = i == phones.count - 1
+            let limit = Int(rate * (initial ? 0.055 : last ? 0.300 : 0.390))
+            let start = edges[i], finish = edges[i+1]
+            let extra = finish - start - limit
+            guard extra > 2 * fade else { continue }
+            let margin = Int((initial ? 0.040 : 0.055) * rate)
+            let low = initial ? 0 : start + margin
+            let high = last ? finish : finish - margin
+            guard high > low else { continue }
+            var run = low, best = low..<low
+            for j in low...high where j == high || abs(samples[j]) >= 0.004 {
+                if j - run > best.count { best = run..<j }
+                run = j + 1
+            }
+            let remove = min(extra, best.count - 2 * fade)
+            guard remove > 2 * fade else { continue }
+            let cut = best.lowerBound + (best.count - remove) / 2
+            removeQuietInterval(&samples, edges: &edges, joins: &joins, cut: cut, end: cut + remove, fade: fade)
+        }
+    }
+
     private static func removeQuietInterval(_ samples: inout [Float], edges: inout [Int], joins: inout [Int],
                                             cut: Int, end: Int, fade: Int) {
         guard cut >= fade, end + fade <= samples.count,
@@ -539,5 +718,78 @@ extension Synthesizer {
         samples.removeSubrange(cut..<end)
         for k in edges.indices where edges[k] > cut { edges[k] = max(cut, edges[k] - (end - cut)) }
         for k in joins.indices where joins[k] > cut { joins[k] = max(cut, joins[k] - (end - cut)) }
+    }
+}
+
+extension Synthesizer {
+    // Estimate pitch from the actual overlap's surroundings. Stored unit
+    // measurements can be several milliseconds away after the splice search.
+    private static let seamTracker: YINPitchTracker = {
+        var c = YINPitchTracker.Configuration()
+        c.minimumFrequency = 95
+        c.maximumFrequency = 375
+        c.unvoicedCeiling = 0.28
+        return YINPitchTracker(configuration: c)
+    }()
+
+    static func smoothWordPitch(_ samples: inout [Float], phones: [TargetPhone], edges: [Int],
+                                joinUnits: [Int], centres: [Int], rate: Double, strength: Double) {
+        let gap = Int(0.004 * rate), span = 2 * Int(ceil(rate / seamTracker.configuration.minimumFrequency)) + 1
+        guard strength > 0, gap >= 1, joinUnits.count == centres.count,
+              edges.count == phones.count + 1 else { return }
+        func pitch(_ wave: [Float]) -> Double? {
+            guard wave.reduce(Float(0), { $0 + $1 * $1 }) > Float(span) * 0.000064 else { return nil }
+            return seamTracker.track(MonoAudio(samples: wave, sampleRate: rate)).first?.frequency
+        }
+        for (j, i) in joinUnits.enumerated() {
+            guard i > 0, i + 1 < phones.count, let word = phones[i].word,
+                  phones[i].phone.isVowel || UnitSelector.sonorants.contains(phones[i].phone),
+                  [i - 1, i + 1].contains(where: { phones[$0].word != nil && phones[$0].word != word })
+            else { continue }
+            // Protect the entire last word and the rule-based question rise,
+            // including the neighboring phones the smoothing window touches.
+            if let p = phones[i].position, p.question {
+                let last = i + p.fromEnd
+                guard p.fromEnd > PitchContour.endBins, phones.indices.contains(last),
+                      word != phones[last].word, phones[i + 1].word != phones[last].word else { continue }
+            }
+            let centre = centres[j]
+            let left = j > 0 ? (centre - centres[j - 1]) / 2 : centre
+            let right = j + 1 < centres.count ? (centres[j + 1] - centre) / 2 : samples.count - centre
+            let lower = phones[i - 1].word == nil ? edges[i] : edges[i - 1]
+            let upper = phones[i + 1].word == nil ? edges[i + 1] : edges[i + 2]
+            let radius = min(Int(0.045 * rate), left, right, centre - lower, upper - centre)
+            guard radius >= gap + span,
+                  let a = pitch(Array(samples[(centre - gap - span)..<(centre - gap)].reversed())),
+                  let b = pitch(Array(samples[(centre + gap)..<(centre + gap + span)])) else { continue }
+            let step = 12 * log2(b / a)
+            // Ignore vibrato-sized changes and unreliable octave jumps.
+            guard abs(step) > 0.65, abs(step) < 5 else { continue }
+            let shift = min(1.4, (abs(step) - 0.65) * 0.5 * min(1, strength))
+            let slope = (step > 0 ? 1.0 : -1.0) * (exp2(shift / 12) - 1)
+            glide(&samples, centre: centre, radius: radius, slope: slope, blend: max(1, gap))
+        }
+    }
+
+    /// The displacement and its slope vanish at both ends. Speed up one
+    /// flank and slow the other by the same amount, with a rounded peak
+    /// through the crossfade. No pitch periods are repeated or removed.
+    private static func glide(_ samples: inout [Float], centre: Int, radius: Int, slope: Double, blend: Int) {
+        let start = centre - radius
+        let source = Array(samples[start..<(centre + radius)])
+        for k in 2..<(source.count - 2) {
+            var distance = Double(abs(k - radius))
+            if distance < Double(blend) {
+                distance = 0.5 * (distance * distance / Double(blend) + Double(blend))
+            }
+            let remaining = Double(radius) - distance
+            let pos = Double(k) + slope * remaining * remaining / (2 * Double(radius))
+            let i = Int(pos), t = Float(pos - Double(i))
+            // Four-point cubic interpolation for fractional sample positions.
+            let a = source[i - 1], b = source[i], c = source[i + 1], d = source[i + 2]
+            let u = 2 * a - 5 * b + 4 * c - d
+            let v = 3 * (b - c) + d - a
+            samples[start + k] = b + 0.5 * t * (c - a + t * (u + t * v))
+        }
     }
 }

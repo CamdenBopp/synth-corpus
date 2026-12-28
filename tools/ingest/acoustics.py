@@ -265,3 +265,60 @@ def prosody(x, phones, text, flag, joins=()):
             flag(
                 "ending", vowels[-1][0], f"Last vowel moves {delta:+.1f} semitones", 61
             )
+
+
+def onsets(x, phones, links, joins, flag):
+    """Inspect word starts using the unstretched phone times and selection trace."""
+    # The first unit has no preceding splice. Subsequent discontinuities
+    # and the renderer's join times are in exactly the same order.
+    cuts = (i for i in range(1, len(links)) if links[i]["joined"])
+    splice = dict(zip(cuts, joins, strict=True))
+    for i in range(1, len(phones) - 1):
+        p, word_id, a, b = phones[i]
+        previous, previous_id, start, _ = phones[i - 1]
+        following, next_id, _, end = phones[i + 1]
+        if word_id == previous_id or word_id != next_id or word_id == "-":
+            continue
+        word = links[i]["target"]
+        if p in ("L", "R") and previous in VOWELS and following in VOWELS:
+            # A drawn-out initial liquid can sound like a spare syllable.
+            # Leave room for a deliberately slow word or a long preceding vowel.
+            if b - a >= 0.140 and b - a >= 0.9 * (end - b) and a - start <= 0.090:
+                flag(
+                    "long_onset",
+                    a,
+                    f"{word} starts with {1000*(b-a):.0f} ms of {p} before a "
+                    f"{1000*(end-b):.0f} ms vowel",
+                    88,
+                )
+            continue
+        if p not in ("S", "SH") or i not in splice:
+            continue
+        # A splice inside the hiss discards the donor's ending. Only a
+        # splice at the far edge can carry that transition into the next phone.
+        if abs(splice[i] - b) > 1 / SR:
+            continue
+        donor = links[i - 1]["following"]
+        if donor not in VOWELS or donor == following:
+            continue
+        y = x[round(a * SR) : round(b * SR)]
+        if len(y) < 880:
+            continue
+        # Smooth over eight samples to attenuate hiss. Compare the final
+        # 10 ms with the preceding three windows, all inside this one phone.
+        frames = y[-880:].reshape(4, 220)
+        levels = [db(rms(np.convolve(f, np.ones(8) / 8, mode="valid"))) for f in frames]
+        rise = levels[-1] - np.median(levels[:-1])
+        if rise < 10 or levels[-1] < -48:
+            continue
+        # A different vowel may color the onset. Before a voiceless stop
+        # a strong vowel-like pulse can instead introduce an extra syllable.
+        severe = following in ("P", "T", "K") and rise >= 16 and levels[-1] >= -38
+        flag(
+            "vowel_leak" if severe else "onset_join",
+            b - 0.005,
+            f"{word} uses {p} from {links[i-1]['next_word']} before {following}. "
+            f"The recording leads into {donor}. Low-frequency level rose "
+            f"{rise:.0f} dB in the last 10 ms of {p}",
+            96 if severe else 88,
+        )

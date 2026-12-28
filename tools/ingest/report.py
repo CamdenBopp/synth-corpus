@@ -45,6 +45,8 @@ def summary(records, samples):
                 blockers.append(
                     f"{stage} recognition above word error budget or no words"
                 )
+            if counts["vowel_leak"]:
+                blockers.append(f"{stage} has a possible extra vowel before a stop")
             if any(t["priority"] >= 100 for t in issues):
                 blockers.append(f"{stage} has unusable audio")
         if issues:

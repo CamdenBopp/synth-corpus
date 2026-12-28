@@ -11,14 +11,22 @@ func ltsCommand(_ arguments: [String]) throws {
     let words = lexicon.entries.keys.sorted()
     let heldOut = Set(words.enumerated().filter { $0.offset % 20 == 0 }.map(\.element))
     let clock = ContinuousClock()
-    var model = LetterToSound.train(lexicon: lexicon) { _ in false }
-    let trainTime = clock.measure {
-        model = LetterToSound.train(lexicon: lexicon) { heldOut.contains($0) }
-    }
+    let start = clock.now
+    var model = LetterToSound.train(lexicon: lexicon) { heldOut.contains($0) }
+    let trainTime = clock.now - start
     let evaluation = LetterToSound.evaluate(model, lexicon: lexicon, words: heldOut.sorted())
     print(String(format: "held-out word accuracy %.1f%% (%d of %d), %d rules, trained in %@",
                  evaluation.wordAccuracy * 100, evaluation.wordsCorrect, evaluation.words, model.ruleCount,
                  "\(trainTime)"))
+    var guarded = model
+    guarded.nucleusGuard = true
+    let guardedEvaluation = LetterToSound.evaluate(guarded, lexicon: lexicon, words: heldOut.sorted())
+    let changed = heldOut.filter { model.pronounce($0) != guarded.pronounce($0) }.count
+    print(String(format: "with nucleus guard %.1f%% (%d of %d); %d held-out words changed",
+                 guardedEvaluation.wordAccuracy * 100, guardedEvaluation.wordsCorrect, guardedEvaluation.words, changed))
+    for word in ["weybridge", "paroxysms", "rhythms", "prism"] {
+        print("  \(word): \(model.pronounce(word).map(\.description).joined(separator: " ")) -> \(guarded.pronounce(word).map(\.description).joined(separator: " "))")
+    }
     for word in ["synthesizer", "voiceover", "kubernetes", "camden", "photograph", "knight", "thoughtfully"] {
         print("  \(word): \(model.pronounce(word).map(\.description).joined(separator: " "))")
     }

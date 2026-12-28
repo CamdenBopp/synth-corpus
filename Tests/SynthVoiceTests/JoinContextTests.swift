@@ -193,4 +193,145 @@ struct JoinContextTests {
         #expect(r.samples[1_100..<1_500].allSatisfy { $0 == -0.25 })
         #expect(r.joinAtBoundary == [false])
     }
+
+    @Test func laxVowelJoinsCostMoreAtAnyStress() {
+        #expect(UnitSelector.nucleusAudibility(.EH, stress: 0) == 0)
+        #expect(UnitSelector.nucleusAudibility(.EH, stress: 0, laxVowelJoin: 3) == 6)
+        #expect(UnitSelector.nucleusAudibility(.AE, stress: 1, laxVowelJoin: 3) == 6)
+        #expect(UnitSelector.nucleusAudibility(.IH, stress: 0, laxVowelJoin: 3) == 0)
+    }
+
+    @Test func measuredDamageReplacesTheJoinLocationRule() {
+        for (phone, damage) in [(Phone.S, Float(0)), (.R, 0.11)] {
+            var selector = Self.selector(phone, spread: 1)
+            let base = selector.joinCost(0, 2)
+            selector.weights.joinLocation = 1   // ignored once measured costs are on
+            selector.weights.measuredJoinLocation = 2
+            #expect(abs(selector.joinCost(0, 2) - base - 2 * damage) < 1e-5)
+        }
+    }
+}
+
+@Suite("Contextual crossfades")
+struct ContextualCrossfadeTests {
+    @Test func considersBothHalvesAndKeepsTiesAtTheOriginalCut() {
+        let reference = [Float](repeating: 0.2, count: 32)
+        func shift(_ candidate: [Float]) -> Int {
+            Concatenator.continuationOffset(reference, candidate, centre: 16, radius: 8, width: 8, step: 1)
+        }
+        #expect(shift(reference) == 0)
+        var early = reference
+        early[8..<16] = ArraySlice(repeating: -0.2, count: 8)
+        #expect(shift(early) == 8)
+        #expect(shift(Array(early.reversed())) == -8)
+    }
+
+    @Test func stopsKeepTheirAttackAndVowelsGetMoreOverlap() {
+        func length(_ phone: Phone) -> Int {
+            Concatenator.overlap(phone, period: 80, rate: 16_000)
+        }
+        #expect(length(.K) < length(.S))
+        #expect(length(.S) < length(.M))
+        #expect(length(.M) < length(.AA))
+        #expect(length(.sil) == 80)
+    }
+
+    @Test func contextualSplicesPreserveDurationAndEpochOrder() {
+        var database = ToyVoice.make()
+        database.epochs = Array(stride(from: 0, to: database.pool.count, by: 80)).map(UInt32.init)
+        var renderer = Concatenator(database: database)
+        let path: [Int32] = [0, 1, 6, 7]
+        let baseline = renderer.renderDetailed(path)
+        let natural = renderer.render([0, 1, 2, 3])
+        renderer.bidirectionalSearch = true
+        renderer.phonemeFades = true
+        let result = renderer.renderDetailed(path)
+        #expect(renderer.render([0, 1, 2, 3]) == natural)
+        #expect(result.samples.count == baseline.samples.count)
+        #expect(result.unitBoundaries == baseline.unitBoundaries)
+        #expect(result.joins.count == 1)
+        #expect(result.epochs == result.epochs.sorted())
+        #expect(Set(result.epochs).count == result.epochs.count)
+        #expect(result.epochs.allSatisfy { result.samples.indices.contains($0) })
+        #expect(renderer.render(path) == result.samples)
+    }
+
+    @Test func switchingBackRestoresTheBalancedPreset() {
+        var s = ApprovedSettingsTests().synthesizer()
+        s.useContextualSettings()
+        #expect(s.concatenator.bidirectionalSearch && s.concatenator.phonemeFades)
+        s.useBalancedSettings()
+        #expect(!s.concatenator.bidirectionalSearch && !s.concatenator.phonemeFades)
+    }
+}
+
+@Suite("Pitch across words")
+struct WordPitchTests {
+    let rate = 16_000.0
+    func signal(_ endHz: Double) -> [Float] {
+        (0..<3200).map { i in
+            let hz = i < 1600 ? 200.0 : endHz
+            return Float(0.25 * sin(2 * Double.pi * hz * Double(i - 1600) / rate))
+        }
+    }
+
+    func smooth(_ input: [Float], question: Bool = false, sameWord: Bool = false) -> [Float] {
+        var audio = input
+        var phones = [TargetPhone(phone: .AA, word: 0), TargetPhone(phone: .L, word: sameWord ? 0 : 1),
+                      TargetPhone(phone: .IY, word: sameWord ? 0 : 1)]
+        Synthesizer.assignPhrasePositions(&phones, endings: Array(repeating: question ? .question : .major, count: 3))
+        Synthesizer.smoothWordPitch(&audio, phones: phones, edges: [0, 1200, 2000, 3200],
+                                    joinUnits: [1], centres: [1600], rate: rate, strength: 1)
+        return audio
+    }
+
+    @Test func switchingBackKeepsContextualJoinsButRestoresRecordedPitch() {
+        var s = ApprovedSettingsTests().synthesizer()
+        s.useConnectedSettings()
+        #expect(s.wordPitchSmoothing > 0)
+        s.useContextualSettings()
+        #expect(s.wordPitchSmoothing == 0)
+        #expect(s.concatenator.bidirectionalSearch && s.concatenator.phonemeFades)
+    }
+
+    @Test func longFinalQuestionWordIsProtectedBeforeTheRise() {
+        var phones = [TargetPhone(phone: .AA, word: 0), TargetPhone(phone: .L, word: 1)]
+        phones += Array(repeating: TargetPhone(phone: .IY, word: 1), count: 6)
+        Synthesizer.assignPhrasePositions(&phones, endings: Array(repeating: .question, count: phones.count))
+        let original = signal(230)
+        var samples = original
+        Synthesizer.smoothWordPitch(&samples, phones: phones, edges: [0, 1200, 2000, 2500, 2600, 2700, 2800, 3000, 3200],
+                                    joinUnits: [1], centres: [1600], rate: rate, strength: 1)
+        #expect(samples == original)
+    }
+
+    @Test func leavesNaturalAndUnreliablePitchAlone() {
+        for hz in [0.0, 200, 205, 310] {
+            let input = signal(hz)
+            #expect(smooth(input) == input)
+        }
+        let input = signal(230)
+        #expect(smooth(input, question: true) == input)
+        #expect(smooth(input, sameWord: true) == input)
+    }
+
+    @Test func reducesBothRisingAndFallingStepsLocally() throws {
+        func jump(_ audio: [Float]) throws -> Double {
+            var c = YINPitchTracker.Configuration()
+            c.minimumFrequency = 100
+            func hz(_ index: Int) throws -> Double {
+                let window = MonoAudio(samples: Array(audio[index..<(index + 330)]), sampleRate: rate)
+                return try #require(YINPitchTracker(configuration: c).track(window).first?.frequency)
+            }
+            return try abs(log2(hz(1664) / hz(1206)))
+        }
+        for hz in [170.0, 230] {
+            let input = signal(hz), output = smooth(input)
+            #expect(output.count == input.count)
+            #expect(output.prefix(880) == input.prefix(880))
+            #expect(output.suffix(880) == input.suffix(880))
+            let before = try jump(input), after = try jump(output)
+            #expect(after < before && after > 0)
+        }
+    }
 }

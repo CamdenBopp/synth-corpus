@@ -11,7 +11,7 @@ from functools import cache
 
 import numpy as np
 
-from acoustics import SR, VOWELS, db, inspect, prosody, read, rms
+from acoustics import SR, VOWELS, db, inspect, onsets, prosody, read, rms
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILDER = ROOT / ".build/release/voicebuild"
@@ -393,6 +393,7 @@ def trace(path, groups):
                     word=source[p][1],
                     end=round(source[p + 1][3], 4),
                     next_word=source[p + 1][1],
+                    following=source[p + 2][0] if p + 2 < len(source) else None,
                     indices=[source[p][4], source[p + 1][4]],
                     joined=row["continued"] == "false",
                     target=row["leftWord"],
@@ -401,43 +402,55 @@ def trace(path, groups):
     return links
 
 
+def render_trace(path, groups):
+    rows = [s.split() for s in path.with_suffix(".phones.tsv").read_text().splitlines()]
+    phones = [(p, w, float(a), float(b)) for p, w, a, b in rows]
+    links = trace(path.with_suffix(".units.tsv"), groups)
+    if not links or len(links) + 1 != len(phones):
+        raise ValueError(f"Incomplete trace in {path}")
+    joins = [float(t) for t in path.with_suffix(".joins.txt").read_text().splitlines()]
+    if any(not np.isfinite(t) or t < 0 for t in joins) or any(
+        not (0 <= a <= b < float("inf")) for _, _, a, b in phones
+    ):
+        raise ValueError(f"Invalid timing trace in {path}")
+    return phones, links, joins
+
+
+def render_batch(out, voice, settings, prompts, rate, stage, builder):
+    folder = out / stage
+    log = run(
+        out / "commands.log",
+        builder,
+        "batch",
+        voice,
+        voice / "cmudict.dict",
+        voice / "lts.plist",
+        out / "probes.txt",
+        folder,
+        "--rate",
+        rate,
+        "--phones",
+        "--trace",
+        *(v for value in settings for v in ["--set", value]),
+    )
+    files = [folder / f"{i+1:03}.wav" for i in range(len(prompts))]
+    return files, log
+
+
 def render(out, voice, groups, settings, prompts, records):
     samples = []
     for rate, stage in [("1", "normal"), ("1.6", "fast")]:
         print(
             f"Rendering and recognizing {len(prompts)} probes at {rate}x.", flush=True
         )
-        folder = out / stage
-        log = run(
-            out / "commands.log",
-            BUILDER,
-            "batch",
-            voice,
-            voice / "cmudict.dict",
-            voice / "lts.plist",
-            out / "probes.txt",
-            folder,
-            "--rate",
-            rate,
-            "--phones",
-            "--trace",
-            *(v for value in settings for v in ["--set", value]),
-        )
-        files = [folder / f"{i+1:03}.wav" for i in range(len(prompts))]
+        files, log = render_batch(out, voice, settings, prompts, rate, stage, BUILDER)
         asr = recognize(out, files)
         for i, path in enumerate(files):
             r = item(path.stem, path, prompts[i], stage)
             flag = flagger(r)
             x = read(path)
             r.update(inspect(x, flag))
-            rows = [
-                s.split()
-                for s in path.with_suffix(".phones.tsv").read_text().splitlines()
-            ]
-            phones = [(p, w, float(a), float(b)) for p, w, a, b in rows]
-            links = trace(path.with_suffix(".units.tsv"), groups)
-            if not links or len(links) + 1 != len(phones):
-                raise ValueError(f"Incomplete trace in {path}")
+            phones, links, joins = render_trace(path, groups)
             transcript(r, asr[path.name], phones if rate == "1" else None)
             for diag in re.findall(rf"diagnostic {i+1}: (.*)", log):
                 flag("selection", None, diag, 89)
@@ -458,10 +471,7 @@ def render(out, voice, groups, settings, prompts, records):
                     (p, link["target"], a, b)
                     for (p, _, a, b), link in zip(phones, links)
                 ]
-                joins = [
-                    float(t)
-                    for t in path.with_suffix(".joins.txt").read_text().splitlines()
-                ]
+                onsets(x, phones, links, joins, flag)
                 prosody(x, named + [phones[-1]], r["text"], flag, joins)
                 for issue in r["issues"]:
                     if issue["time"] is not None:

@@ -55,10 +55,75 @@ $V intonation-fit $D build/lts.plist build/voice/intonation.plist $LJ build/alig
 $V duration-fit $D build/lts.plist build/voice/durations.plist $LJ build/align/alignments.tsv
 $V break-fit $D build/lts.plist build/voice/breaks.plist $LJ build/align/alignments.tsv
 $V word-keys build/voice build/align/alignments.tsv
-$V say build/voice $D build/lts.plist "Hello there." -o hello.wav --set preset=4
+$V say build/voice $D build/lts.plist "Hello there." -o hello.wav --set preset=6
 ```
 
-The speech extension uses the balanced preset (`--set preset=4`). It favors
+The speech extension uses preset 7 when the bundled voice includes the
+[hybrid timing tables](eval/alignment/README.md#hybrid-voice). It uses
+preset 6 for ordinary voices.
+
+For the latest voice settings, use `--set preset=13` with `say` or `batch`.
+[Cadence](tools/ingest/selection.md) favors longer runs of recorded speech
+at normal speed and uses an optional learned join score at higher rates.
+It also checks what follows an initial S or SH in the source recording
+and reduces the chance of an extra vowel before a stop. Run the
+[word onset checks](tools/ingest/README.md#verify-word-starts-after-a-change)
+to test a voice after changing its recordings or settings.
+
+Preset 11 (Clarity) scores how well each recording matches the target
+spectrum and adjusts timing at faster rates. Preset 12 (Flow) adds word
+boundary and articulation costs. Presets 11–13 work with the original
+audio pool and do not require a separate room-reduced copy.
+
+All presets check words with multiple recording changes and a pitch jump
+of at least three semitones. The selector retries that word and its transition
+to the next word, favoring longer runs from one recording. It keeps the
+replacement only if the jump shrinks, joins decrease and phone durations
+stay close. Use `--set continuity=0` with `say` or `batch` to reproduce
+the previous selection. The room reduction settings are independent.
+
+Preset 10 adds a light pass to preset 9 for fading low and middle
+frequencies. Use `--set preset=10` with `say` or `batch` and the same
+hybrid bundle with `dry.pcm`. With `batch --rate 1.6`, the time stretcher
+uses preset 9 to choose frame positions and plays the processed audio.
+Swift callers can use `useFocusedSettings()`, request
+`synthesize(text, includeRateGuide: true)` and pass `result.rateGuide`
+as the stretcher's `guide` when changing speed.
+
+Preset 9 combines [source and output room reduction](tools/room/README.md)
+with preset 8. Use `--set preset=9` with a hybrid bundle containing
+`dry.pcm`. The original audio remains available through `--set preset=8`.
+
+Preset 8 is an opt-in refinement of preset 7 for the same hybrid bundle.
+Use `--set preset=8` with `say` or `batch`. It adjusts unusually high
+statement accents, favors voiced V before voiced stops, and gives the
+prefix of “unread” secondary stress. It compares vowel levels within
+a phrase, softens bright vowels and sibilants, and shortens quiet minor
+breaks to 75 ms when the audio permits. Yes/no questions retain their
+pitch targets. Use `--set preset=7` to reproduce the original hybrid.
+
+For a lighter room sound, try `--set preset=8 --set decayReduction=0.26`.
+Set this option after the preset. The default is 0 (off). Values from 0
+through 1 bound the fractional low-band attenuation during a decay.
+The pass runs on joined speech before rate conversion. It estimates fading
+energy in two frequency bands during vowels and sonorants. It leaves
+pauses, obstruents and the first 30 ms of each voiced run alone. This
+can also reduce natural vowel tails. It does not estimate or invert a
+room impulse response. Original recordings and unit tables stay unchanged.
+
+Preset 6 measures pitch on both sides of
+voiced joins near word boundaries and eases abrupt changes over up to
+45 ms per side. It leaves the final word of yes/no questions alone.
+Use `--set preset=6 --set wordPitchSmoothing=0.5` for a lighter effect,
+or `--set preset=5` to keep the original pitch.
+
+Preset 5 compares both recordings before
+and after a proposed join, sliding the cuts together to preserve timing.
+Vowels get longer blends than stops. For comparisons, disable either
+change with `--set bidirectionalSearch=0` or `--set phonemeFades=0`
+after `--set preset=5`.
+
+The balanced preset (`--set preset=4`) favors
 voiced vowels in rising question endings, shortens quiet gaps at minor
 breaks and before long final K releases, and adjusts unusually loud
 sibilants and quiet interior words.

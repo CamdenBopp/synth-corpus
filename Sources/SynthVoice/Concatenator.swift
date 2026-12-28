@@ -26,6 +26,9 @@ public struct Concatenator: Sendable {
     /// a fricative differ audibly when spliced mid-noise; at its edge the
     /// spectrum changes anyway.
     public var boundaryJoinPhones: Set<Phone> = []
+    /// Splice inside the hiss if the donor leads into a different vowel or
+    /// if voicing would leak into a following consonant.
+    public var protectFricativeOnsets = false
     /// Optimal coupling (Conkie & Isard 1997): at a voiced mid-phone join,
     /// both cut points may move up to this far, in steps of
     /// `couplingStepSeconds`, to the pair of frames whose spectra match
@@ -39,6 +42,10 @@ public struct Concatenator: Sendable {
     public var crossfadePeriods = 1.0
     /// Compensate for cancellation at joins between unrelated waveforms.
     public var adaptiveFade = false
+    /// Look for matching continuations on both sides of a phase-aligned cut.
+    public var bidirectionalSearch = false
+    /// Choose the overlap according to the sound that carries the join.
+    public var phonemeFades = false
     /// Attenuate the louder side of a voiced splice before blending.
     public var levelMatch: Float = 0
 
@@ -94,6 +101,116 @@ public struct Concatenator: Sendable {
         return best
     }
 
+    static func overlap(_ phone: Phone, period: Int, rate: Double) -> Int {
+        let ms: Double
+        switch phone.manner {
+        case .vowel: ms = min(14, 2000 * Double(period) / rate)
+        case .nasal, .liquid, .glide: ms = min(10, 1500 * Double(period) / rate)
+        case .stop, .affricate: ms = 2
+        case .fricative: ms = 4
+        case .silence: return period
+        }
+        return max(1, Int((ms * rate / 1000).rounded()))
+    }
+
+    /// Slide the two cuts together after phase alignment. Both the outgoing
+    /// recording's continuation and the incoming recording's lead-in must
+    /// agree. A shared offset keeps the rendered phone length unchanged.
+    static func continuationOffset(_ x: [Float], _ y: [Float], centre: Int,
+                                   radius: Int, width: Int, step: Int) -> Int {
+        func mismatch(_ start: Int) -> Float {
+            var residual: Float = 0, power: Float = 0
+            for k in start..<(start + width) {
+                let d = x[k] - y[k]
+                residual += d * d
+                power += x[k] * x[k] + y[k] * y[k]
+            }
+            // A pair of nearly silent windows is weak evidence of a match.
+            return power > Float(width) * 0.0001 ? residual / power : 1
+        }
+        func score(_ offset: Int) -> Float {
+            let before = mismatch(centre + offset - width)
+            let after = mismatch(centre + offset)
+            return max(before, after) + 0.5 * min(before, after)
+                 + 0.08 * Float(abs(offset)) / Float(radius)
+        }
+        var best = 0, minimum = score(0)
+        for delta in stride(from: step, through: radius, by: step) {
+            for offset in [-delta, delta] {
+                let value = score(offset)
+                if value < minimum { best = offset; minimum = value }
+            }
+        }
+        return best
+    }
+
+    /// Keep both windows inside the shared phone, including the portions
+    /// that would have played had each source recording continued naturally.
+    private func splice(left: Int, right: Int, cut: Int, begin: Int, period: Int,
+                        voiced: Bool, available: Int, length: inout Int) -> Int {
+        let units = database.units
+        guard bidirectionalSearch || phonemeFades, units.indices.contains(left + 1), right > 0 else { return 0 }
+        let a = units[left], next = units[left + 1], b = units[right], prior = units[right - 1]
+        guard a.right == b.left, a.right != .sil, next.follows(a), b.follows(prior) else { return 0 }
+        let rightRoom = min(next.boundary - cut, b.boundary - begin)
+        guard rightRoom > 0 else { return 0 }
+        let rate = database.sampleRate
+        if phonemeFades { length = Self.overlap(a.right, period: period, rate: rate) }
+        length = min(length, rightRoom)
+        guard bidirectionalSearch, voiced, a.right.isVowel || UnitSelector.sonorants.contains(a.right) else { return 0 }
+
+        let leftRoom = min(cut - a.boundary, begin - prior.boundary)
+        let half = length / 2, width = max(half + 1, period)
+        let radius = min(Int(0.008 * rate), leftRoom + half - width, rightRoom - half - width, available)
+        let step = max(1, Int(0.0005 * rate))
+        guard radius >= step else { return 0 }
+        let pad = radius + width
+        func context(_ start: Int) -> [Float] {
+            let centre = start + half
+            return database.pool.floats((centre - pad)..<(centre + pad))
+        }
+        return Self.continuationOffset(context(cut), context(begin), centre: pad,
+                                       radius: radius, width: width, step: step)
+    }
+
+    private static func correlation(_ x: [Float], _ y: [Float], start: Int) -> Float {
+        var dot: Float = 0, energyA: Float = 0, energyB: Float = 0
+        for k in x.indices {
+            let a = x[k], b = y[start + k]
+            dot += a * b; energyA += a * a; energyB += b * b
+        }
+        return dot / max((energyA * energyB).squareRoot(), 1e-9)
+    }
+
+    /// A phase match over one period may drift across a longer voiced fade.
+    /// Keep the longer transition unless a whole period matches clearly better.
+    /// Slide the energy sums to avoid allocating or rescanning each window.
+    static func coherentInset(_ x: [Float], _ y: [Float], width: Int) -> Int? {
+        guard width > 0, x.count == y.count, width < x.count else { return nil }
+        let threshold = Double(correlation(x, y, start: 0)) + 0.05
+        guard threshold < 1 else { return nil }
+        var xx = 0.0, yy = 0.0, xy = 0.0
+        func add(_ i: Int, sign: Double) {
+            let a = Double(x[i]), b = Double(y[i])
+            xx += sign * a * a
+            yy += sign * b * b
+            xy += sign * a * b
+        }
+        var best: Int?
+        var score = max(0, threshold)
+        for i in x.indices {
+            add(i, sign: 1)
+            if i >= width { add(i - width, sign: -1) }
+            guard i + 1 >= width, xx > 1e-9, yy > 1e-9 else { continue }
+            let match = xy / (xx * yy).squareRoot()
+            if match > score {
+                best = i + 1 - width
+                score = match
+            }
+        }
+        return best
+    }
+
     public func render(_ selection: [Int32]) -> [Float] { renderDetailed(selection).samples }
 
     /// Rendered audio plus where things landed in it, for prosody
@@ -142,7 +259,9 @@ public struct Concatenator: Sendable {
             // B from its boundary on.
             if boundaryJoinPhones.contains(a.right), database.units.indices.contains(previousIndex + 1),
                case let next = database.units[previousIndex + 1], next.follows(a), next.boundary > a.end,
-               unit.end > unit.boundary {
+               unit.end > unit.boundary,
+               !(protectFricativeOnsets && a.context.wordBoundary &&
+                 (a.right == .S || a.right == .SH) && next.right.isVowel && next.right != unit.right) {
                 copy(a.end, next.boundary)
                 let length = min(Int(unvoicedCrossfadeSeconds * rate), unit.end - unit.boundary)
                 let tail = pool.floats(next.boundary..<(next.boundary + length))
@@ -168,39 +287,49 @@ public struct Concatenator: Sendable {
             let period = voiced.map { Int((rate / Double($0)).rounded()) } ?? Int(unvoicedCrossfadeSeconds * rate)
             let onePeriod = min(max(period, Int(minimumPeriodSeconds * rate)), Int(maximumPeriodSeconds * rate))
             let search = voiced == nil ? 0 : onePeriod
-            let length = voiced == nil ? onePeriod : max(1, Int((Double(onePeriod) * crossfadePeriods).rounded()))
+            var length = voiced == nil ? onePeriod : max(1, Int((Double(onePeriod) * crossfadePeriods).rounded()))
             // Optimal coupling moves A's cut (trimming or extending what was
             // copied) and B's start.
             let (da, db) = voiced == nil ? (0, 0) : coupling(a, unit)
-            if da < 0 {
-                out.removeLast(min(-da, out.count))
-                while let last = epochs.last, last >= out.count { epochs.removeLast() }
-            } else if da > 0 {
-                copy(a.end, a.end + da)
-            }
             let aEnd = a.end + da, bStart = unit.start + db
             let tail = pool.floats(aEnd..<(aEnd + length))
             let window = pool.floats((bStart - search)..<(bStart + search + length))
             var bestShift = 0
             var bestScore = -Float.infinity
             for shift in -search...search {
-                var dot: Float = 0, energyA: Float = 0, energyB: Float = 0
-                for k in 0..<length {
-                    let x = tail[k], y = window[shift + search + k]
-                    dot += x * y; energyA += x * x; energyB += y * y
-                }
-                let score = dot / max((energyA * energyB).squareRoot(), 1e-9)
+                let score = Self.correlation(tail, window, start: shift + search)
                 if score > bestScore { bestScore = score; bestShift = shift }
             }
-            let begin = bStart + bestShift
+            let offset = splice(left: previousIndex, right: Int(index), cut: aEnd, begin: bStart + bestShift,
+                                period: onePeriod, voiced: voiced != nil,
+                                available: out.count + da - (boundaries.last ?? 0), length: &length)
+            var cut = aEnd + offset, begin = bStart + bestShift + offset
+            if phonemeFades, voiced != nil, length > onePeriod,
+               a.right.isVowel || UnitSelector.sonorants.contains(a.right),
+               let inset = Self.coherentInset(pool.floats(cut..<(cut + length)),
+                                              pool.floats(begin..<(begin + length)), width: onePeriod) {
+                // Move both cuts equally to preserve duration and phone boundaries.
+                cut += inset
+                begin += inset
+                length = onePeriod
+            }
+            if cut < a.end {
+                out.removeLast(min(a.end - cut, out.count))
+                while let last = epochs.last, last >= out.count { epochs.removeLast() }
+            } else if cut > a.end {
+                copy(a.end, cut)
+            }
+            let changed = cut != aEnd || length != tail.count
+            let outgoing = changed ? pool.floats(cut..<(cut + length)) : tail
             let incoming = pool.floats(begin..<(begin + length))
+            if changed { bestScore = Self.correlation(outgoing, incoming, start: 0) }
             let fadeStart = out.count
             joins.append(fadeStart + length / 2); atBoundary.append(false)
             starts.append(fadeStart)
             boundaries.append(fadeStart + unit.boundary - begin)
             // The raised-cosine weight crosses one half at the fade's middle.
             let half = length / 2
-            for e in database.epochs(in: aEnd..<(aEnd + half)) { epochs.append(fadeStart + Int(e) - aEnd) }
+            for e in database.epochs(in: cut..<(cut + half)) { epochs.append(fadeStart + Int(e) - cut) }
             for e in database.epochs(in: (begin + half)..<(begin + length)) { epochs.append(fadeStart + Int(e) - begin) }
             let equalPower = equalPowerUnvoiced && voiced == nil
             var leftGain: Float = 1, rightGain: Float = 1
@@ -223,7 +352,7 @@ public struct Concatenator: Sendable {
             let correlation = min(1, max(0, bestScore))
             for k in 0..<length {
                 let w = 0.5 - 0.5 * cos(Float.pi * (Float(k) + 0.5) / Float(length))
-                let x = tail[k] * leftGain, y = incoming[k] * rightGain
+                let x = outgoing[k] * leftGain, y = incoming[k] * rightGain
                 if adaptiveFade, a.right != .sil {
                     // A linear blend of uncorrelated signals loses 3 dB at
                     // its midpoint. Aligned periodic signals need no boost.

@@ -38,7 +38,7 @@ def main():
         dest="settings",
         action="append",
         default=[],
-        help="repeatable voicebuild override, preset=4 by default",
+        help="repeatable voicebuild override, preset=6 by default",
     )
     args = parser.parse_args()
     if (
@@ -55,7 +55,7 @@ def main():
     if not prompts or any(not words(t) for t in prompts):
         parser.error("probes must contain spoken English text")
     if not any(s.startswith("preset=") for s in args.settings):
-        args.settings.insert(0, "preset=4")
+        args.settings.insert(0, "preset=6")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     save(
